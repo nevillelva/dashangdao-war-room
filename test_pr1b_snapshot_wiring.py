@@ -315,11 +315,23 @@ try:
     check("乾跑時即使開關打開也不記錄", CALLS[-1]["_snap"] is None)
 finally:
     os.environ.pop("BT_DRY_RUN")
+_SAVED_ENV = {k: os.environ.get(k) for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA")}
+
+
+def _as_run(run_id):
+    """每次入口呼叫視為一次獨立的 GitHub 執行（真實情況下同一次執行只會呼叫入口一次）；
+    不依賴執行環境本身的 GITHUB_RUN_ID（CI 上兩次呼叫會拿到同一個 run_id）。"""
+    os.environ["GITHUB_RUN_ID"] = str(run_id)
+    os.environ["GITHUB_RUN_ATTEMPT"] = "1"
+
+
 store = SnapSB(T.FakeSB())
+_as_run(5001)
 o = entry(store, "backup")
 check("開關打開：回傳值不變、寫入一筆 already_complete 決策",
       o == {"result": "already_complete"} and CALLS[-1]["_snap"] is not None
       and [r["outcome"] for r in store.snap] == ["already_complete"], str([r["outcome"] for r in store.snap]))
+_as_run(5002)
 try:
     entry(store, "boom")
     check("核心拋例外時照樣往外拋（不被吞掉）", False)
@@ -327,12 +339,18 @@ except ValueError:
     check("核心拋例外時照樣往外拋（不被吞掉）", store.snap[-1]["outcome"] == "error")
 _orig_finish = ds.BtRunRecorder._finish
 ds.BtRunRecorder._finish = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("finish broken"))
+_as_run(5003)
 try:
     o = entry(store, "backup")
     check("收尾本身壞掉：回傳值不受影響", o == {"result": "already_complete"})
 finally:
     ds.BtRunRecorder._finish = _orig_finish
     os.environ.pop(ds.WRITE_ENV, None)
+    for k_, v_ in _SAVED_ENV.items():
+        if v_ is None:
+            os.environ.pop(k_, None)
+        else:
+            os.environ[k_] = v_
 
 print("情境 8：日誌安全")
 import io
