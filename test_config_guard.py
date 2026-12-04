@@ -179,6 +179,60 @@ chk("set_config：拒絕紀錄寫入失敗不影響回傳（仍 False）", ss.se
 chk("set_config：舊行為——資料庫寫入例外回 False",
     ss.set_config(types.SimpleNamespace(table=lambda n: (_ for _ in ()).throw(RuntimeError("down"))), "div_yield_min", "1") is False)
 
+# ------------------------------------------------------------------ 5b) 防護本身故障時必須 fail-closed（第二輪審查）
+cg.reset_dedupe()
+PROT = ["bt_strategy_config", "breaker_enabled", "risk_breaker_v1", "sector_map_v1", "bt_old_cands_2026-12-04"]
+
+
+def _with_broken_guard(mode, fn):
+    """mode='import'：config_guard 無法匯入；mode='raise'：guard_write 執行時丟例外。"""
+    saved_mod, saved_fn = sys.modules.get("config_guard"), cg.guard_write
+    try:
+        if mode == "import":
+            sys.modules["config_guard"] = None          # import 會丟 ImportError
+        else:
+            def _boom(*a, **k): raise RuntimeError("guard broken")
+            cg.guard_write = _boom
+        return fn()
+    finally:
+        cg.guard_write = saved_fn
+        if saved_mod is not None:
+            sys.modules["config_guard"] = saved_mod
+
+
+for mode in ("import", "raise"):
+    fk = FakeSB()
+    H.SUPABASE_ENABLED, H.SUPABASE_CONN = True, fk
+    st.session_state["user_role"] = "admin"
+    for k in PROT:
+        def _go(k=k):
+            try:
+                return H.sb_set_config(k, SECRET, "x"), False
+            except Exception:
+                return None, True
+        res, raised = _with_broken_guard(mode, _go)
+        chk(f"UI guard 故障({mode})：受保護 {k} 回 False、不拋例外", res is False and not raised)
+    chk(f"UI guard 故障({mode})：受保護 key 完全沒有 upsert", len(fk.writes("system_config")) == 0)
+    res, _ = _with_broken_guard(mode, lambda: (H.sb_set_config("div_yield_min", "3", ""), 0))
+    chk(f"UI guard 故障({mode})：一般設定同樣 fail-closed（回 False、不寫）", res is False and len(fk.writes("system_config")) == 0)
+
+    fs = FakeSB()
+    for k in PROT:
+        def _go2(k=k):
+            try:
+                return ss.set_config(fs, k, SECRET), False
+            except Exception:
+                return None, True
+        res, raised = _with_broken_guard(mode, _go2)
+        chk(f"排程 guard 故障({mode})：受保護 {k} 回 False、不拋例外", res is False and not raised)
+    chk(f"排程 guard 故障({mode})：沒有任何 upsert", len(fs.writes("system_config")) == 0)
+    chk(f"排程 guard 故障({mode})：紀錄沒有設定值", SECRET not in json.dumps(fs.ops, ensure_ascii=False, default=str))
+
+# 故障恢復後行為回復正常（確認測試沒有污染模組）
+fk2 = FakeSB(); H.SUPABASE_CONN = fk2
+chk("guard 恢復後 UI 一般設定正常寫入", H.sb_set_config("div_yield_min", "3", "") is True and len(fk2.writes("system_config")) == 1)
+chk("guard 恢復後排程一般設定正常寫入", ss.set_config(FakeSB(), "today_gate_mode", "bull") is True)
+
 # ------------------------------------------------------------------ 6) 靜態掃描：直接寫 system_config 的呼叫點必須登記
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WRITE_OPS = {"upsert", "insert", "update", "delete"}

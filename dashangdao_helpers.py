@@ -3710,12 +3710,20 @@ def log_watchlist_entries_batch(entries):
 
 def sb_set_config(config_key, config_value, description=""):
     # 【WIN-01 PR-P1】安全相關設定（人工授權類／系統狀態類）後台一律不可寫；拒絕回 False、不拋例外、紀錄不含設定值
+    # 防護本身故障（匯入失敗、檢查時出錯）一律 fail-closed：不寫入、回 False。
     try:
         import config_guard as _cg
+    except Exception:  # noqa: BLE001
+        return False
+    try:
         _role = st.session_state.get("user_role")
     except Exception:  # noqa: BLE001
-        _cg, _role = None, None
-    if _cg is not None and not _cg.guard_write(SUPABASE_CONN, config_key, "ui", _role):
+        _role = None
+    try:
+        _allowed = _cg.guard_write(SUPABASE_CONN, config_key, "ui", _role)
+    except Exception:  # noqa: BLE001
+        return False
+    if not _allowed:
         return False
 
     def _do():
