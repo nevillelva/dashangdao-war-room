@@ -8885,6 +8885,10 @@ def _revenue_signals_for(uprices, cfg, as_of, preview=False):
     return sigs, info
 
 
+# 【PR-1b】決策快照寫入開關的環境變數名稱（放在 PR-0 區段外：它是環境變數名，不是 PR-0 決策代碼）
+_DS_WRITE_ENV = "DECISION_SNAPSHOT_WRITE"
+
+
 # ===== PR-0 BEGIN：bt_nightly 每日重複執行修正（規格 v10.1）=====
 # 主要入口＝stage_signal 結尾；備援入口＝Worker 直接派發的 bt_nightly。兩者共用：
 #   候選快照（同一訊號日只寫一次、第一份有效快照為準）、claim（stage=bt_nightly_run_claim，不是互斥鎖）、
@@ -9360,10 +9364,39 @@ def _bt_access_failed(sb, run_date, sd, role, code, exc, run_sha):
 
 
 def bt_nightly_entry(sb, role, name_map=None, mem_cands=None):
-    """bt_nightly 的唯一入口。role='primary'（stage_signal 結尾，帶 mem_cands）或 'backup'（直接派發）。"""
+    """bt_nightly 的唯一入口。role='primary'（stage_signal 結尾，帶 mem_cands）或 'backup'（直接派發）。
+
+    【PR-1b 決策快照】只有環境變數 DECISION_SNAPSHOT_WRITE=1（且非乾跑）時才載入 decision_snapshot 並記錄；
+    預設關閉時直接呼叫原流程 _bt_nightly_entry_core，行為與 PR-1b 之前完全相同。
+    快照只『記錄』，不改任何決策、閘門或回傳值；記錄失敗一律吞下，不影響交易。"""
+    if os.environ.get(_DS_WRITE_ENV, "").strip() != "1":
+        return _bt_nightly_entry_core(sb, role, name_map=name_map, mem_cands=mem_cands)
+    rec = None
+    try:
+        import decision_snapshot as _ds
+        rec = _ds.recorder_if_enabled(role)
+    except Exception as e:   # noqa: BLE001
+        print(f"[decision_snapshot] 初始化失敗（不影響交易）：{type(e).__name__}")
+    if rec is None:
+        return _bt_nightly_entry_core(sb, role, name_map=name_map, mem_cands=mem_cands)
+    sc = rec.collector.scratch
+    try:
+        out = _bt_nightly_entry_core(sb, role, name_map=name_map, mem_cands=mem_cands, _snap=rec.collector)
+    except Exception as e:   # noqa: BLE001
+        rec.finish(sb, None, sc.get("signal_date"), sc.get("run_date"), exc=e)
+        raise
+    rec.finish(sb, out, sc.get("signal_date"), sc.get("run_date"))
+    return out
+
+
+def _bt_nightly_entry_core(sb, role, name_map=None, mem_cands=None, _snap=None):
+    """bt_nightly_entry 的原主體（PR-1b 只改名並加 _snap；_snap 為 None 時與原本逐行相同）。"""
     now = _bt_now_taipei()
     run_date = now.strftime("%Y-%m-%d")
     sd = _bt_expected_signal_date(now)
+    if _snap:
+        _snap.mark("signal_date", sd)
+        _snap.mark("run_date", run_date)
     run_sha = _bt_run_sha()
     tag = f"[bt_nightly/{role}]"
     dry = os.environ.get("BT_DRY_RUN", "").strip() == "1"
@@ -9530,6 +9563,8 @@ def bt_nightly_entry(sb, role, name_map=None, mem_cands=None):
                                f"run_sha={run_sha} claim={cid}")
         ctx = {"signal_date": sd, "claim_id": cid, "run_sha": run_sha, "cand_source": dec["cand_source"],
                "cand_hash": dec["cand_hash"], "cand_hash_version": dec["cand_hash_version"]}
+        if _snap:
+            ctx["_snap"] = _snap
         res = stage_bt_nightly(sb, name_map=name_map, old_cands=dec["cands"], old_skip=(dec["use"] == "A"), _ctx=ctx)
         result = str((res or {}).get("status") or "ok")
         return {"result": "ran", "decision": dec["row"], "status": result}
@@ -9570,6 +9605,9 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
     now = datetime.now(TAIPEI_TZ)
     run_date = now.strftime("%Y-%m-%d")
     cfg = _bt_cfg(sb)
+    _snap = (_ctx or {}).get("_snap")   # 【PR-1b】決策快照收集器；預設為 None，以下掛鉤全部略過
+    if _snap:
+        _snap.mark("cfg", cfg)
     dry = os.environ.get("BT_DRY_RUN", "").strip() == "1"
     if dry:
         print("[bt_nightly] 🧪 BT_DRY_RUN=1：只讀取、只列印，不寫入任何資料表、不推播")
@@ -9627,6 +9665,8 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
     pend = [r for r in rows if r.get("status") == "pending"]
 
     universe = br.load_universe(int(cfg["universe_n"]))
+    if _snap:
+        _snap.mark("universe", universe)
     if not universe:
         _log(sb, "bt_nightly", run_date, 0, 0, "no_universe", "母體清單為空（twse_market_snapshot 無成交值資料）")
         _notify(f"⚠️ [{run_date}] bt_nightly：母體清單為空，略過")
@@ -9634,12 +9674,17 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
     _old_syms = {str(c.get("symbol")) for c in (old_cands or []) if c.get("symbol")} if bts.RULE_OLDSCORE in (cfg.get("rules") or []) else set()
     need = sorted(set(universe) | {str(r.get("symbol")) for r in rows if r.get("symbol")} | _old_syms)
     prices = br.download_prices(need, int(cfg["years"]))
+    if _snap:
+        _snap.mark("downloaded", lambda: list(prices))
     if expected_s:
         # 盤中執行時 yfinance 會帶出「今天尚未收完的 K 棒」；一律砍掉，只用已收盤的交易日（與回測一致）
         _cut = pd.Timestamp(expected_s)
         prices = {k: v[v.index <= _cut] for k, v in prices.items()}
         prices = {k: v for k, v in prices.items() if len(v) >= 300}
     uprices = {s: prices[s] for s in universe if s in prices}
+    if _snap:
+        _snap.mark("after_cut", lambda: list(prices))
+        _snap.mark("uprices", uprices)
     if len(uprices) < 0.7 * len(universe):
         msg = f"價格下載不足：母體 {len(universe)} 檔只取得 {len(uprices)} 檔（<70%），本次不產生訊號、不判定出場"
         _log(sb, "bt_nightly", run_date, 0, 0, "data_incomplete", msg)
@@ -9655,6 +9700,8 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
             as_of = d_
             break
     as_of_s = as_of.strftime("%Y-%m-%d")
+    if _snap:
+        _snap.mark("as_of", as_of_s)
     if expected_s and as_of_s < expected_s:
         msg = f"價格資料最新只到 {as_of_s}，預期應到 {expected_s}（尚未更新）；本次不動作，等下次執行"
         _log(sb, "bt_nightly", run_date, 0, 0, "stale_data", msg)
@@ -9683,6 +9730,8 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
             "exit_reason": res["reason"],
             "realized_pnl": round(net * cap_basis, 0), "realized_roi": round(net * 100, 2),
         }).eq("id", row["id"]).execute()
+        if _snap:
+            _snap.mark_exit(row, res)
         _zh = {"take_profit": "停利", "stop_loss": "停損", "time_stop": "滿20日出場"}.get(res["reason"], res["reason"])
         closed_msgs.append(f"{names.get(row['symbol']) or row.get('name') or row['symbol']}({row['symbol']})"
                            f" {_zh} {net*100:+.1f}%（持有{res['days_held']}日）")
@@ -9803,6 +9852,8 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
         except Exception as e:
             print(f"[bt_nightly] 盤勢旗標計算失敗，本次不套用盤勢閘門：{type(e).__name__}: {e}")
             _rflags = {}
+            if _snap:
+                _snap.fail_open("regime_flags", e)
         _rg_dropped = []
         if str(cfg.get("regime_gate") or "off").lower() != "off" and sigs and _rflags:
             try:
@@ -9815,6 +9866,8 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
                           + "、".join(f"{d_[0]['symbol']}({d_[0].get('rule')})" for d_ in _rg_dropped[:10]) + f"｜{_rg_dropped[0][2]}")
             except Exception as e:
                 print(f"[bt_nightly] 盤勢閘門處理失敗，本次不套用：{type(e).__name__}: {e}")
+                if _snap:
+                    _snap.fail_open("regime_gate", e)
         # 【10/6】族群閘門（10/7 起改近 5 年版）：只動『要不要新掛單』，不影響既有持倉出場
         _gate_dropped = []
         if str(cfg.get("sector_gate") or "off").lower() != "off" and sigs:
@@ -9838,6 +9891,8 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
                           "、".join(f"{d_[0]['symbol']}({d_[0].get('sector')}/{d_[0].get('rule')})" for d_ in _gate_dropped[:10]))
             except Exception as e:
                 print(f"[bt_nightly] 族群閘門處理失敗，本次不套用：{type(e).__name__}: {e}")
+                if _snap:
+                    _snap.fail_open("sector_gate", e)
         try:
             _recent_cut = (as_of - pd.Timedelta(days=int(cfg["cooldown_days"]) * 3 // 2 + 2)).strftime("%Y-%m-%d")
             _rt = (sb.table("system_portfolio").select("symbol,entry_date").eq("trade_type", bts.TRADE_TYPE)
@@ -9865,6 +9920,10 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
                           .eq("status", "closed").order("exit_date", desc=True).limit(60).execute().data) or []
             _st_rb = _cfg_json("risk_breaker_v1") or {}
             _paused, _why_rb, _ns_rb = _rb.evaluate_breaker(_closed_rb, _st_rb, run_date, cfg)
+            if _snap:
+                _snap.mark("breaker", lambda: {"paused": bool(_paused), "reason": _why_rb or "",
+                                               "n_closed_read": len(_closed_rb), "state_before": _st_rb,
+                                               "state_after": _ns_rb})
             if _paused:
                 info["breaker"] = _why_rb
                 sigs = []
@@ -9874,6 +9933,8 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
                     _notify(f"🛑 [{run_date}] 風險預算熔斷：{_why_rb}\n（只暫停『新進場』，既有持倉照常出場；到期自動恢復。想關閉：bt_strategy_config 設 {{\"breaker_enabled\": false}}）")
         except Exception as _e_rb:
             print(f"[bt_nightly] 風險預算處理失敗，本次不套用：{type(_e_rb).__name__}: {_e_rb}")
+            if _snap:
+                _snap.fail_open("risk_budget", _e_rb)
         # 【2026-10-07 治本・審查後補】個別規則的同時持倉上限（舊評分修復版每晚都可能有候選，不設上限會占滿 k_slots、擠掉三條已驗證規則）
         try:
             _open_tags = [str(h.get("strategy_tag") or bts.STRATEGY_TAG) for h in still_open] + \
@@ -9884,6 +9945,8 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
                 print(f"[bt_nightly] 規則名額上限擋下 {len(_slot_dropped)} 檔｜{_slot_dropped[0][1]}")
         except Exception as _e_slot:
             print(f"[bt_nightly] 規則名額上限處理失敗，本次不套用：{type(_e_slot).__name__}: {_e_slot}")
+            if _snap:
+                _snap.fail_open("rule_slots", _e_slot)
         picked = bts.pick_new_entries(sigs, n_open, int(cfg["k_slots"]),
                                       max(0, int(cfg["max_new_per_day"]) - _already_today), recently)
         ins = []
@@ -9956,6 +10019,11 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
             f"{('同族群上限擋下' + str(len(info.get('cap_dropped') or [])) + '檔、') if info.get('cap_dropped') else ''}"
             f"{('🛑熔斷中、') if info.get('breaker') else ''}"
             f"新掛單{len(picked)}｜成交{len(entered)}、出場{len(closed_msgs)}、取消{cancelled}｜持倉{len(still_open)}")
+    if _snap:
+        _snap.mark("info", info)
+        _snap.mark("picked", lambda: [{"symbol": s_["symbol"], "rule": s_.get("rule")} for s_ in picked])
+        _snap.mark("counts", lambda: {"entered": len(entered), "closed": len(closed_msgs), "cancelled": cancelled,
+                                      "open_after": len(still_open) + len(picked)})
     _log(sb, "bt_nightly", run_date, len(picked), len(entered) + len(closed_msgs), gate_status, note)
     lines = [f"🐉 [{run_date}] 回測規則夜間作業（穿山惡龍 MA{cfg['ma_n']}＋爆量回檔＋營收動能＋舊評分修復版）", note]
     _rgi = info.get("regime") or {}
