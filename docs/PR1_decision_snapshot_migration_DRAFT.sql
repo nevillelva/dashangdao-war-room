@@ -112,14 +112,15 @@ revoke all on public.decision_snapshot from anon, authenticated;
 revoke update, delete, truncate on public.decision_snapshot from service_role;
 grant select, insert on public.decision_snapshot to service_role;
 
--- 5) 便利檢視：每筆原始紀錄的最新有效版本（最後一筆修正；沒有修正則為自己）
+-- 5) 便利檢視：每筆原始紀錄的最新有效版本（修正鏈最深的一筆；沒有修正則為自己）
+--    依鏈深度判定，不依寫入時間（同一交易內 now() 相同，時間排序會不穩定）；同深度（對同一列做兩次修正）才比時間。
 create view public.decision_snapshot_effective with (security_invoker = true) as
 with recursive chain as (
-    select s.decision_snapshot_id as root_id, s.* from public.decision_snapshot s where s.supersedes_id is null
+    select s.decision_snapshot_id as root_id, 0 as chain_depth, s.* from public.decision_snapshot s where s.supersedes_id is null
     union all
-    select c.root_id, d.* from chain c join public.decision_snapshot d on d.supersedes_id = c.decision_snapshot_id
+    select c.root_id, c.chain_depth + 1, d.* from chain c join public.decision_snapshot d on d.supersedes_id = c.decision_snapshot_id
 )
-select distinct on (root_id) * from chain order by root_id, created_at desc, evaluated_at desc;
+select distinct on (root_id) * from chain order by root_id, chain_depth desc, created_at desc, evaluated_at desc;
 revoke all on public.decision_snapshot_effective from anon, authenticated;
 
 commit;
