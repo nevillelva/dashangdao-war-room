@@ -455,6 +455,10 @@ def set_config(sb, key, value):
     尾盤進場階段能讀回來決定要執行哪些候選標的。用upsert，同一個key
     每天覆蓋，不會累積歷史紀錄(如果需要歷史，system_run_log已經有記錄)。
     """
+    # 【WIN-01 PR-P1】人工授權類設定排程也不可寫；系統狀態類（risk_breaker_v1、bt_old_cands_* 等）允許
+    import config_guard as _cg
+    if not _cg.guard_write(sb, key, "scheduler"):
+        return False
     try:
         sb.table("system_config").upsert(
             {"config_key": key, "config_value": str(value)}, on_conflict="config_key"

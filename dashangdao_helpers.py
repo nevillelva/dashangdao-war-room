@@ -3709,6 +3709,15 @@ def log_watchlist_entries_batch(entries):
 
 
 def sb_set_config(config_key, config_value, description=""):
+    # 【WIN-01 PR-P1】安全相關設定（人工授權類／系統狀態類）後台一律不可寫；拒絕回 False、不拋例外、紀錄不含設定值
+    try:
+        import config_guard as _cg
+        _role = st.session_state.get("user_role")
+    except Exception:  # noqa: BLE001
+        _cg, _role = None, None
+    if _cg is not None and not _cg.guard_write(SUPABASE_CONN, config_key, "ui", _role):
+        return False
+
     def _do():
         data = {"config_key": config_key, "config_value": str(config_value), "description": description}
         return SUPABASE_CONN.table("system_config").upsert(data, on_conflict="config_key").execute()
