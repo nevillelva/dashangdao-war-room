@@ -18,6 +18,11 @@
   · 呼叫端字串由呼叫程式自己宣告；角色來自 session_state，不是經過驗證的個人身分。
   · 拒絕紀錄寫在 system_run_log，不是防竄改紀錄。
 拒絕紀錄只含 key／呼叫端／角色／原因，永遠不含設定值。
+
+【可用性取捨】防護本身故障（config_guard 匯入失敗、檢查時丟例外）時，兩個寫入口一律 fail-closed：
+  不寫入、回 False——包含一般設定。代價是 guard 故障期間後台設定與排程的 set_config 暫時不可用，
+  這是刻意選擇（寧可暫停寫設定，也不在防護失效時放行受保護 key）。
+【去重範圍】log_denial 的每小時去重只在單一程序內（_seen 為程序記憶體），不保證多 Worker／多程序全域只記一次。
 """
 import time
 from datetime import datetime
