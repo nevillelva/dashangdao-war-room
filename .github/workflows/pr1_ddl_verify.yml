@@ -1,0 +1,55 @@
+name: PR-1 建表草案驗證（手動，臨時 Postgres）
+
+# 2026-12-04 使用者批准：只能手動觸發。用 GitHub 執行器上的臨時 Postgres 容器驗證
+# docs/PR1_decision_snapshot_migration_DRAFT.sql（不連 Supabase、不使用任何 secrets、跑完容器即銷毀、免費）。
+# 測試列由 decision_snapshot.py 本身產生：程式判合格的列資料庫必須接受、程式判不合格的列資料庫必須拒絕。
+# 日誌只印檢查名稱與 PASS／CHECK_FAIL；全為合成資料，無股票代號與價格。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ['15', '17']
+    services:
+      postgres:
+        image: postgres:${{ matrix.pg }}
+        env:
+          POSTGRES_PASSWORD: postgres   # 臨時容器的本機預設密碼，跑完即銷毀，不是任何正式憑證
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      PGDATABASE: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 伺服器版本
+        run: psql -Atc "select version()"
+      - name: 產生測試腳本（由 decision_snapshot.py 產生測試列）
+        run: python scripts/pr1_ddl_verify/gen_rows.py > /tmp/verify.sql
+      - name: 建立模擬 Supabase 角色
+        run: psql -v ON_ERROR_STOP=1 -q -f scripts/pr1_ddl_verify/supabase_roles.sql
+      - name: 套用建表草案
+        run: psql -v ON_ERROR_STOP=1 -q -f docs/PR1_decision_snapshot_migration_DRAFT.sql
+      - name: 執行驗證
+        run: |
+          set -o pipefail
+          psql -v ON_ERROR_STOP=1 -q -f /tmp/verify.sql 2>&1 | tee /tmp/out.txt
+          total=$(grep -oE "SUMMARY 共 [0-9]+ 項" /tmp/out.txt | grep -oE "[0-9]+")
+          passed=$(grep -c "NOTICE:  PASS " /tmp/out.txt)
+          echo "通過 ${passed} / ${total}"
+          if grep -q "CHECK_FAIL" /tmp/out.txt || [ "${passed}" != "${total}" ]; then exit 1; fi
+          echo "### PG ${{ matrix.pg }}：通過 ${passed} / ${total}" >> "$GITHUB_STEP_SUMMARY"
