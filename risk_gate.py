@@ -112,6 +112,20 @@ def check_authorization(auth, now_utc):
     return True, ""
 
 
+def read_open_pending(sb, trade_type):
+    """讀取現有 pending（同時持倉與名額計算用）。回傳 (ok, rows)；讀取失敗或格式不對 → (False, [])，由呼叫端判 unknown，不丟例外。"""
+    try:
+        rows = (sb.table("system_portfolio").select("symbol,entry_date,strategy_tag").eq("trade_type", trade_type)
+                .eq("status", "pending").execute().data)
+    except Exception:  # noqa: BLE001
+        return False, []
+    if rows is None:
+        rows = []
+    if not isinstance(rows, list) or any(not isinstance(x, dict) or not x.get("symbol") for x in rows):
+        return False, []
+    return True, rows
+
+
 # ------------------------------------------------------------------ 四項控制
 def eval_cooldown(sb, cfg, as_of, trade_type):
     """冷卻期：近 cooldown_days 內建立過的標的集合。讀取失敗／格式錯誤／參數非法 → unknown。回傳 (gate, recently集合)。"""
@@ -239,9 +253,10 @@ def evaluate_all(sb, cfg, raw_cfg_state, raw_cfg, sigs, as_of, run_date, still_o
     sigs（已套用可判定的過濾；若 unknown／paused 則由 decide 另行清空）、recently、gates、cap_dropped、slot_dropped、
     breaker_new_state、breaker_state、notes。"""
     gates, notes = [], []
-    if raw_cfg_state in ("read_failed", "invalid"):
-        # 風險參數設定本身不可信：四項控制皆 unknown（不使用預設值放行）
-        gates = [_gate(c, "unknown", "CONFIG_INVALID") for c in (CTRL_COOLDOWN, CTRL_SECTOR, CTRL_BREAKER, CTRL_SLOTS)]
+    if raw_cfg_state in ("read_failed", "invalid", "inconsistent"):
+        # 風險參數設定本身不可信，或本晚實際使用的參數與嚴格讀到的設定不一致：四項控制皆 unknown（不使用預設值放行）
+        _code = "CONFIG_INCONSISTENT" if raw_cfg_state == "inconsistent" else "CONFIG_INVALID"
+        gates = [_gate(c, "unknown", _code) for c in (CTRL_COOLDOWN, CTRL_SECTOR, CTRL_BREAKER, CTRL_SLOTS)]
         return {"sigs": sigs, "recently": set(), "gates": gates, "cap_dropped": [], "slot_dropped": [],
                 "breaker_new_state": None, "breaker_state": None, "notes": notes}
     g_cd, recently = eval_cooldown(sb, cfg, as_of, bts.TRADE_TYPE)
@@ -253,11 +268,12 @@ def evaluate_all(sb, cfg, raw_cfg_state, raw_cfg, sigs, as_of, run_date, still_o
             "slot_dropped": slot_dropped, "breaker_new_state": new_state, "breaker_state": state, "notes": notes + bnotes}
 
 
-def decide(gates):
-    """回傳 (狀態, unknown 清單)。unknown 優先於 paused（無法判定時不得宣稱已判定）。"""
+def decide(gates, extra_unknown=()):
+    """回傳 (狀態, unknown 清單)。unknown 優先於 paused（無法判定時不得宣稱已判定）。
+    extra_unknown：四項控制以外、同樣必須阻擋新單的無法判定項目（例如現有 pending 讀取失敗）。"""
     unk = [g for g in gates if g["status"] == "unknown"]
-    if unk:
-        return "unknown", [f"{UNKNOWN_CODE[g['name']]}({g['reason_code']})" for g in unk]
+    if unk or extra_unknown:
+        return "unknown", [f"{UNKNOWN_CODE[g['name']]}({g['reason_code']})" for g in unk] + list(extra_unknown)
     if any(g["status"] == "paused" for g in gates):
         return "paused", []
     return "ok", []

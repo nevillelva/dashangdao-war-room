@@ -1,0 +1,132 @@
+# -*- coding: utf-8 -*-
+"""PR-B2：fail-closed 路徑強化（開關開啟時）。
+M1：讀取現有 pending 失敗 → 不崩潰，判 unknown（OPEN_PENDING_READ_FAILED），照常計數、告警，且出場/成交照常。
+M3：本晚實際使用的參數（_bt_cfg，fail-open 讀取）與嚴格讀取的設定不一致 → 判 unknown（CONFIG_INCONSISTENT），不建新單。
+"""
+import ast, json, os
+import pandas as pd
+import test_bt_nightly as T
+
+SRC = open("system_scheduler.py", encoding="utf-8").read()
+_fn = [n for n in ast.parse(SRC).body if isinstance(n, ast.FunctionDef) and n.name == "bt_parse_marker"]
+exec(compile(ast.Module(_fn, []), "s", "exec"), T.ns)
+T.ns["_bt_run_id"] = lambda: os.environ.get("GITHUB_RUN_ID") or "local"
+T.ns["_bt_recent_runlog"] = lambda sb, stage, sd: [{"gate_status": r[3], "note": r[4]} for r in T.RUNLOG if r[0] == stage]
+T.ns["_tg_send_telegram"] = lambda t: (T.TG.append(t) or True, "")
+_REAL_GET = T.ns["get_config"]
+
+FAILS = []
+def ck(n, c, x=""):
+    if not c:
+        FAILS.append(n); print("FAIL", n, x)
+    else:
+        print("ok  ", n)
+
+FAIL_PEND = [False]
+
+
+class Q(T.FakeQuery):
+    def select(self, *a, **k):
+        if FAIL_PEND[0] and self.t == "system_portfolio" and a and a[0] == "symbol,entry_date,strategy_tag":
+            self._boom = True
+        return super().select(*a, **k)
+
+    def execute(self):
+        if getattr(self, "_boom", False):
+            raise RuntimeError("pending read failed")
+        return super().execute()
+
+
+class SB(T.FakeSB):
+    def table(self, name):
+        if name == "system_config":
+            self.db["system_config"] = [{"config_key": k, "config_value": v} for k, v in T.CONFIG.items()]
+        return Q(self.db, name)
+
+
+S = pd.Timestamp("2026-10-02")
+full = T.build_world(S)
+T.UNIVERSE[:] = sorted(full)
+BASE = {"max_new_per_day": 10, "k_slots": 20, "sector_gate": "off", "regime_gate": "off"}
+SMAP = json.dumps({"map": {s: f"族群{i}" for i, s in enumerate(sorted(full))}})
+
+
+def reset(cfg=None):
+    T.CONFIG.clear(); T.TG.clear(); T.RUNLOG.clear()
+    T.CONFIG["bt_strategy_config"] = json.dumps(cfg or BASE)
+    T.CONFIG["sector_map_v1"] = SMAP
+    os.environ["BT_RISK_FAIL_CLOSED"] = "1"
+    FAIL_PEND[0] = False
+    T.ns["get_config"] = _REAL_GET
+    return SB()
+
+
+def night(sb, day, run_id="r1"):
+    os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"] = run_id, "1"
+    T.CUR[0] = T.datetime(day.year, day.month, day.day, 22, 30, tzinfo=T.TZ)
+    T.PRICES.clear(); T.PRICES.update({s: d[d.index <= day] for s, d in full.items()})
+    return T.stage_bt_nightly(sb, name_map={s: f"測試{s}" for s in full})
+
+
+def pend(sb, day=None):
+    return [x for x in sb.db.get("system_portfolio", []) if x["status"] == "pending"
+            and (day is None or str(x["entry_date"])[:10] == str(day)[:10])]
+
+
+def backup(code):
+    return [r for r in T.RUNLOG if r[0] == "bt_nightly_backup" and r[3] == "blocked_unknown" and code in r[4]]
+
+
+def done():
+    return [r for r in T.RUNLOG if r[0] == "bt_nightly" and r[3] in ("normal", "gated")]
+
+
+# ---------- M1：讀取現有 pending 失敗
+sb = reset(); night(sb, S)                      # S 夜正常掛單
+n0 = len(pend(sb)); ck("M1 前置：S 夜有掛單", n0 >= 1)
+day2 = S + pd.offsets.BDay(1)
+T.RUNLOG.clear(); T.TG.clear(); FAIL_PEND[0] = True
+try:
+    night(sb, day2, run_id="m1a"); crashed = None
+except Exception as e:   # noqa: BLE001
+    crashed = type(e).__name__
+ck("M1a 不崩潰", crashed is None, crashed)
+ck("M1b 不建新單", not pend(sb, day2))
+ck("M1c 寫 blocked_unknown（OPEN_PENDING_READ_FAILED）", backup("OPEN_PENDING_READ_FAILED"), T.RUNLOG[-2:])
+ck("M1d 不寫完成列", not done())
+ck("M1e 發一次 unknown 告警", len([m for m in T.TG if "風險控制無法判定" in m]) == 1, T.TG)
+ck("M1f 出場/成交照常（S 夜掛單已成交）", any(x["status"] == "holding" for x in sb.db["system_portfolio"]))
+for i in (2, 3, 4):
+    try:
+        night(sb, day2, run_id=f"m1{i}")
+    except Exception:   # noqa: BLE001
+        pass
+ck("M1g 計入補派，第 4 次用盡", [r for r in T.RUNLOG if r[0] == "bt_nightly" and r[3] == "unknown_exhausted"])
+
+# ---------- M3：參數來源不一致
+STRICT = dict(BASE, sector_cap=1, max_new_per_day=1)
+sb = reset(STRICT)
+_calls = {"n": 0}
+def flaky_get(sb_, k, d):
+    if k == "bt_strategy_config":          # 第一次（_bt_cfg）讀取暫時失敗 → 回傳預設
+        _calls["n"] += 1
+        return d
+    return _REAL_GET(sb_, k, d)
+T.ns["get_config"] = flaky_get
+night(sb, S)
+ck("M3a 前置：確實走到 fail-open 讀取", _calls["n"] >= 1)
+ck("M3b 不建新單", not pend(sb), len(pend(sb)))
+ck("M3c 寫 blocked_unknown（CONFIG_INCONSISTENT）", backup("CONFIG_INCONSISTENT"), T.RUNLOG[-2:])
+ck("M3d 不寫完成列", not done())
+
+# 對照：參數一致時正常
+sb = reset(STRICT); night(sb, S)
+ck("M3e 對照：參數一致 → 正常掛單＋完成列", pend(sb) and done() and not backup("CONFIG_INCONSISTENT"))
+# 對照：設定鍵不存在（兩邊都是預設）→ 正常
+sb = reset(); T.CONFIG.pop("bt_strategy_config"); T.CONFIG["bt_strategy_config"] = ""
+night(sb, S)
+ck("M3f 對照：設定為空（兩邊皆預設）→ 不誤判不一致", not backup("CONFIG_INCONSISTENT"))
+
+os.environ.pop("BT_RISK_FAIL_CLOSED", None)
+print(f"\nPR-B2 stage：失敗 {len(FAILS)}")
+raise SystemExit(1 if FAILS else 0)
