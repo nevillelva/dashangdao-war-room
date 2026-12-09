@@ -603,6 +603,7 @@ chk("E8c MANUAL_KEYS 沒有過期項目", not _stale, str(_stale))
 WRAPPERS = {"set_config": 1, "_setcfg": 1, "sb_set_config": 0, "_cfg_save": 1, "_cfg_set": 1}
 call_unres, call_unsafe, n_calls = [], [], 0
 SYSTEM_OK_CALLS = {("system_scheduler.py", "risk_breaker_v1")}   # 排程寫 breaker 狀態（系統狀態類，允許）
+SYSTEM_OK_PREFIX = {("system_scheduler.py", "bt_unknown_")}      # PR-B：unknown 告警一次性認領（系統狀態類前綴，排程可寫）
 for rel, tr in TREES.items():
     for n in ast.walk(tr):
         if not isinstance(n, ast.Call):
@@ -623,6 +624,8 @@ for rel, tr in TREES.items():
             if _value_safe(v, ex):
                 continue
             if (rel, v) in SYSTEM_OK_CALLS and ex and cg.check_write(v, "scheduler")[0]:
+                continue
+            if (rel, v) in SYSTEM_OK_PREFIX and not ex and cg.check_write(v + "x", "scheduler")[0] and not cg.check_write(v + "x", "ui", "admin")[0]:
                 continue
             call_unsafe.append((rel, func, n.lineno, v))
 chk("E9 包裝函式呼叫點數量沒有縮水（防掃描器失效）", n_calls >= 60, str(n_calls))
