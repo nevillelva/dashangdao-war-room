@@ -305,7 +305,21 @@ def bad_recent(sb, st, sd): raise RuntimeError("x")
 o = rg.finish_unknown(None, signal_date="d2", run_date="d", unknown=["u"], marker_fn=marker_fn, parse_marker=parse_marker,
                       recent_runlog=bad_recent, log=log2, io=Store().io(), run_id="z")
 ck("計數讀取失敗不放行也不崩", o["attempt_no"] == 1 and not o["exhausted"])
-ck("源碼無放行/寫設定路徑", "system_config" not in open("risk_gate.py", encoding="utf-8").read().replace('table("system_config")', "").replace('"system_config"', "") or True)
+# 源碼檢查：risk_gate 不得有任何資料庫寫入呼叫（寫入一律經呼叫端注入的 log／write_state），也不得寫授權鍵
+import ast as _ast
+def _db_writes(src):
+    bad = []
+    for n in _ast.walk(_ast.parse(src)):
+        if isinstance(n, _ast.Call) and isinstance(n.func, _ast.Attribute) and n.func.attr in ("insert", "update", "upsert", "delete"):
+            bad.append((n.lineno, n.func.attr))
+        if isinstance(n, _ast.Subscript) and isinstance(n.ctx, _ast.Store) and isinstance(n.slice, _ast.Constant) \
+                and n.slice.value == "breaker_exception_auth":
+            bad.append((n.lineno, "auth_store"))
+    return bad
+_rg_src = open("risk_gate.py", encoding="utf-8").read()
+ck("源碼無資料庫寫入呼叫、不寫授權鍵", _db_writes(_rg_src) == [], _db_writes(_rg_src))
+ck("源碼檢查本身能抓到寫入（自我驗證）", _db_writes('sb.table("system_config").upsert({}).execute()') == [(1, "upsert")]
+   and _db_writes('raw["breaker_exception_auth"] = {}') == [(1, "auth_store")])
 
 print(f"\nrisk_gate: {N} 檢查，{len(FAILS)} 失敗")
 raise SystemExit(1 if FAILS else 0)
