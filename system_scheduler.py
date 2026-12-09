@@ -9634,6 +9634,10 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
                     if self._w:
                         return lambda: type("R", (), {"data": []})()
                     return self._q.execute
+                if self._w:
+                    # 【PR-B A10 修正】寫入已被吞掉：後面接的 .eq/.in_/.order 等篩選鏈只回傳自身，
+                    # 不再碰底層 builder（真實 supabase 的 update() 回傳物件沒有 .eq，會 AttributeError）
+                    return lambda *a, **k: self
                 attr = getattr(self._q, name)
                 if callable(attr):
                     return lambda *a, **k: _NoWriteQ(attr(*a, **k), self._w)
