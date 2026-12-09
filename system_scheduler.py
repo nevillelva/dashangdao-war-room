@@ -9616,6 +9616,9 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
     _snap = (_ctx or {}).get("_snap")   # 【PR-1b】決策快照收集器；預設為 None，以下掛鉤全部略過
     if _snap:
         _snap.mark("cfg", cfg)
+    import risk_gate as _rgt
+    _fc = _rgt.enabled()      # 【PR-B】預設 False；True 才走 fail-closed 路徑
+    _unknown_list = []
     dry = os.environ.get("BT_DRY_RUN", "").strip() == "1"
     if dry:
         print("[bt_nightly] 🧪 BT_DRY_RUN=1：只讀取、只列印，不寫入任何資料表、不推播")
@@ -9901,60 +9904,105 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
                 print(f"[bt_nightly] 族群閘門處理失敗，本次不套用：{type(e).__name__}: {e}")
                 if _snap:
                     _snap.fail_open("sector_gate", e)
-        try:
-            _recent_cut = (as_of - pd.Timedelta(days=int(cfg["cooldown_days"]) * 3 // 2 + 2)).strftime("%Y-%m-%d")
-            _rt = (sb.table("system_portfolio").select("symbol,entry_date").eq("trade_type", bts.TRADE_TYPE)
-                   .gte("entry_date", _recent_cut).execute().data) or []
-            recently = {str(x["symbol"]) for x in _rt}
-        except Exception:
-            recently = set()
-        _pend_now = (sb.table("system_portfolio").select("symbol,entry_date,strategy_tag").eq("trade_type", bts.TRADE_TYPE)
-                     .eq("status", "pending").execute().data) or []
-        n_open = len(still_open) + len(_pend_now)
-        recently |= {str(x["symbol"]) for x in _pend_now} | {str(h["symbol"]) for h in still_open}
-        # 冪等：同一訊號日已掛出的單要先從「每日新進上限」扣掉，重跑同一夜不會多挑幾檔
-        _already_today = sum(1 for x in _pend_now if str(x.get("entry_date"))[:10] == as_of_s)
-        _already_syms = [str(x["symbol"]) for x in _pend_now if str(x.get("entry_date"))[:10] == as_of_s]
-        # 【2026-10-07 F6】持倉風險預算（只擋『新進場』，不動既有持倉；任何例外一律放行）：①同族群上限 ②連續虧損熔斷
-        try:
-            import risk_budget as _rb
-            _smap_rb = (_cfg_json("sector_map_v1") or {}).get("map") or {}
-            _held_rb = [str(h["symbol"]) for h in still_open] + [str(x["symbol"]) for x in _pend_now]
-            sigs, _cap_dropped = _rb.sector_cap_filter(sigs, _smap_rb, _held_rb, cap=int(cfg.get("sector_cap") or 0))
-            if _cap_dropped:
-                info["cap_dropped"] = [{"symbol": d_[0]["symbol"], "why": d_[1]} for d_ in _cap_dropped]
-                print(f"[bt_nightly] 同族群上限擋下 {len(_cap_dropped)} 檔：" + "、".join(f"{d_[0]['symbol']}" for d_ in _cap_dropped[:10]) + f"｜{_cap_dropped[0][1]}")
-            _closed_rb = (sb.table("system_portfolio").select("exit_date,realized_roi").eq("trade_type", bts.TRADE_TYPE)
-                          .eq("status", "closed").order("exit_date", desc=True).limit(60).execute().data) or []
-            _st_rb = _cfg_json("risk_breaker_v1") or {}
-            _paused, _why_rb, _ns_rb = _rb.evaluate_breaker(_closed_rb, _st_rb, run_date, cfg)
+        if _fc:
+            # 【PR-B】fail-closed 路徑（BT_RISK_FAIL_CLOSED=1 才進來；預設關閉＝走下方舊路徑，行為不變）。
+            # 四項風險控制各自獨立評估：任一項無法判定 → 不建新 pending、不寫完成列（見 risk_gate.finish_unknown）。
+            _pend_now = (sb.table("system_portfolio").select("symbol,entry_date,strategy_tag").eq("trade_type", bts.TRADE_TYPE)
+                         .eq("status", "pending").execute().data) or []
+            _cfg_state, _raw_cfg_fc = "ok", {}
+            _stc, _rawc = _rgt.strict_read(sb, "bt_strategy_config")
+            if _stc == "read_failed":
+                _cfg_state = "read_failed"
+            elif _stc == "ok":
+                _psc, _objc = _rgt.parse_json_obj(_rawc)
+                if _psc == "invalid":
+                    _cfg_state = "invalid"
+                elif _psc == "ok":
+                    _raw_cfg_fc = _objc
+            _res_fc = _rgt.evaluate_all(sb, cfg, _cfg_state, _raw_cfg_fc, sigs, as_of, run_date, still_open, _pend_now,
+                                        bts, __import__("risk_budget"), datetime.now(timezone.utc))
+            sigs, recently = _res_fc["sigs"], _res_fc["recently"]
+            n_open = len(still_open) + len(_pend_now)
+            recently |= {str(x["symbol"]) for x in _pend_now} | {str(h["symbol"]) for h in still_open}
+            _already_today = sum(1 for x in _pend_now if str(x.get("entry_date"))[:10] == as_of_s)
+            _already_syms = [str(x["symbol"]) for x in _pend_now if str(x.get("entry_date"))[:10] == as_of_s]
+            _status_fc, _unknown_list = _rgt.decide(_res_fc["gates"])
+            info["risk_gates"] = _rgt.machine_gates(_res_fc["gates"])
+            if _res_fc["cap_dropped"]:
+                info["cap_dropped"] = [{"symbol": d_[0]["symbol"], "why": d_[1]} for d_ in _res_fc["cap_dropped"]]
+            if _res_fc["slot_dropped"]:
+                info["slot_dropped"] = [{"symbol": d_[0]["symbol"], "why": d_[1]} for d_ in _res_fc["slot_dropped"]]
+            for _n_fc in _res_fc["notes"]:
+                print(f"[bt_nightly] 風險控制例外授權：{_n_fc}")
             if _snap:
-                _snap.mark("breaker", lambda: {"paused": bool(_paused), "reason": _why_rb or "",
-                                               "n_closed_read": len(_closed_rb), "state_before": _st_rb,
-                                               "state_after": _ns_rb})
-            if _paused:
-                info["breaker"] = _why_rb
+                _snap.mark("risk_gates", lambda: _rgt.machine_gates(_res_fc["gates"]))
+            if _status_fc == "unknown":
                 sigs = []
-                print(f"[bt_nightly] 🛑 {_why_rb}")
-                if _ns_rb and _ns_rb != _st_rb:
-                    _setcfg(sb, "risk_breaker_v1", json.dumps(_ns_rb, ensure_ascii=False))
-                    _notify(f"🛑 [{run_date}] 風險預算熔斷：{_why_rb}\n（只暫停『新進場』，既有持倉照常出場；到期自動恢復。想關閉：bt_strategy_config 設 {{\"breaker_enabled\": false}}）")
-        except Exception as _e_rb:
-            print(f"[bt_nightly] 風險預算處理失敗，本次不套用：{type(_e_rb).__name__}: {_e_rb}")
-            if _snap:
-                _snap.fail_open("risk_budget", _e_rb)
-        # 【2026-10-07 治本・審查後補】個別規則的同時持倉上限（舊評分修復版每晚都可能有候選，不設上限會占滿 k_slots、擠掉三條已驗證規則）
-        try:
-            _open_tags = [str(h.get("strategy_tag") or bts.STRATEGY_TAG) for h in still_open] + \
-                         [str(x.get("strategy_tag") or bts.STRATEGY_TAG) for x in _pend_now]
-            sigs, _slot_dropped = bts.limit_rule_slots(sigs, _open_tags, cfg.get("rule_slots"))
-            if _slot_dropped:
-                info["slot_dropped"] = [{"symbol": d_[0]["symbol"], "why": d_[1]} for d_ in _slot_dropped]
-                print(f"[bt_nightly] 規則名額上限擋下 {len(_slot_dropped)} 檔｜{_slot_dropped[0][1]}")
-        except Exception as _e_slot:
-            print(f"[bt_nightly] 規則名額上限處理失敗，本次不套用：{type(_e_slot).__name__}: {_e_slot}")
-            if _snap:
-                _snap.fail_open("rule_slots", _e_slot)
+                print(f"[bt_nightly] 🧱 風險控制無法判定，本夜阻擋新單：{'、'.join(_unknown_list)}")
+            elif _status_fc == "paused":
+                _g_br = next(g_ for g_ in _res_fc["gates"] if g_["name"] == "breaker")
+                info["breaker"] = _g_br.get("why") or ""
+                sigs = []
+                print(f"[bt_nightly] 🛑 {info['breaker']}")
+                _ns_fc, _st_fc = _res_fc["breaker_new_state"], _res_fc["breaker_state"]
+                if _ns_fc and _ns_fc != _st_fc:
+                    _setcfg(sb, "risk_breaker_v1", json.dumps(_ns_fc, ensure_ascii=False))
+                    _notify(f"🛑 [{run_date}] 風險預算熔斷：{info['breaker']}\n（只暫停『新進場』，既有持倉照常出場；到期自動恢復）")
+        else:
+            try:
+                _recent_cut = (as_of - pd.Timedelta(days=int(cfg["cooldown_days"]) * 3 // 2 + 2)).strftime("%Y-%m-%d")
+                _rt = (sb.table("system_portfolio").select("symbol,entry_date").eq("trade_type", bts.TRADE_TYPE)
+                       .gte("entry_date", _recent_cut).execute().data) or []
+                recently = {str(x["symbol"]) for x in _rt}
+            except Exception:
+                recently = set()
+            _pend_now = (sb.table("system_portfolio").select("symbol,entry_date,strategy_tag").eq("trade_type", bts.TRADE_TYPE)
+                         .eq("status", "pending").execute().data) or []
+            n_open = len(still_open) + len(_pend_now)
+            recently |= {str(x["symbol"]) for x in _pend_now} | {str(h["symbol"]) for h in still_open}
+            # 冪等：同一訊號日已掛出的單要先從「每日新進上限」扣掉，重跑同一夜不會多挑幾檔
+            _already_today = sum(1 for x in _pend_now if str(x.get("entry_date"))[:10] == as_of_s)
+            _already_syms = [str(x["symbol"]) for x in _pend_now if str(x.get("entry_date"))[:10] == as_of_s]
+            # 【2026-10-07 F6】持倉風險預算（只擋『新進場』，不動既有持倉；任何例外一律放行）：①同族群上限 ②連續虧損熔斷
+            try:
+                import risk_budget as _rb
+                _smap_rb = (_cfg_json("sector_map_v1") or {}).get("map") or {}
+                _held_rb = [str(h["symbol"]) for h in still_open] + [str(x["symbol"]) for x in _pend_now]
+                sigs, _cap_dropped = _rb.sector_cap_filter(sigs, _smap_rb, _held_rb, cap=int(cfg.get("sector_cap") or 0))
+                if _cap_dropped:
+                    info["cap_dropped"] = [{"symbol": d_[0]["symbol"], "why": d_[1]} for d_ in _cap_dropped]
+                    print(f"[bt_nightly] 同族群上限擋下 {len(_cap_dropped)} 檔：" + "、".join(f"{d_[0]['symbol']}" for d_ in _cap_dropped[:10]) + f"｜{_cap_dropped[0][1]}")
+                _closed_rb = (sb.table("system_portfolio").select("exit_date,realized_roi").eq("trade_type", bts.TRADE_TYPE)
+                              .eq("status", "closed").order("exit_date", desc=True).limit(60).execute().data) or []
+                _st_rb = _cfg_json("risk_breaker_v1") or {}
+                _paused, _why_rb, _ns_rb = _rb.evaluate_breaker(_closed_rb, _st_rb, run_date, cfg)
+                if _snap:
+                    _snap.mark("breaker", lambda: {"paused": bool(_paused), "reason": _why_rb or "",
+                                                   "n_closed_read": len(_closed_rb), "state_before": _st_rb,
+                                                   "state_after": _ns_rb})
+                if _paused:
+                    info["breaker"] = _why_rb
+                    sigs = []
+                    print(f"[bt_nightly] 🛑 {_why_rb}")
+                    if _ns_rb and _ns_rb != _st_rb:
+                        _setcfg(sb, "risk_breaker_v1", json.dumps(_ns_rb, ensure_ascii=False))
+                        _notify(f"🛑 [{run_date}] 風險預算熔斷：{_why_rb}\n（只暫停『新進場』，既有持倉照常出場；到期自動恢復。想關閉：bt_strategy_config 設 {{\"breaker_enabled\": false}}）")
+            except Exception as _e_rb:
+                print(f"[bt_nightly] 風險預算處理失敗，本次不套用：{type(_e_rb).__name__}: {_e_rb}")
+                if _snap:
+                    _snap.fail_open("risk_budget", _e_rb)
+            # 【2026-10-07 治本・審查後補】個別規則的同時持倉上限（舊評分修復版每晚都可能有候選，不設上限會占滿 k_slots、擠掉三條已驗證規則）
+            try:
+                _open_tags = [str(h.get("strategy_tag") or bts.STRATEGY_TAG) for h in still_open] + \
+                             [str(x.get("strategy_tag") or bts.STRATEGY_TAG) for x in _pend_now]
+                sigs, _slot_dropped = bts.limit_rule_slots(sigs, _open_tags, cfg.get("rule_slots"))
+                if _slot_dropped:
+                    info["slot_dropped"] = [{"symbol": d_[0]["symbol"], "why": d_[1]} for d_ in _slot_dropped]
+                    print(f"[bt_nightly] 規則名額上限擋下 {len(_slot_dropped)} 檔｜{_slot_dropped[0][1]}")
+            except Exception as _e_slot:
+                print(f"[bt_nightly] 規則名額上限處理失敗，本次不套用：{type(_e_slot).__name__}: {_e_slot}")
+                if _snap:
+                    _snap.fail_open("rule_slots", _e_slot)
         picked = bts.pick_new_entries(sigs, n_open, int(cfg["k_slots"]),
                                       max(0, int(cfg["max_new_per_day"]) - _already_today), recently)
         ins = []
@@ -9991,6 +10039,18 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
                     + f"隔日開盤進場，停利{int(tp*100)}%／停損{int(round(bts.sl_for(cfg, s.get('rule'))*100))}%／最長{hold}日"
                     + (f"｜族群：{s['sector']}（回測閘門：{s['gate']}）" if s.get("sector") else "")),
             })
+        if ins and _fc:
+            try:
+                _before_fc = len(ins)
+                ins = _rgt.dedupe_pending(sb, bts.TRADE_TYPE, ins, as_of_s)
+                _keep_fc = {r_["symbol"] for r_ in ins}
+                picked = [s_ for s_ in picked if s_["symbol"] in _keep_fc or s_["symbol"] in _already_syms]
+                if len(ins) < _before_fc:
+                    print(f"[bt_nightly] 送單前去重：略過 {_before_fc - len(ins)} 檔同訊號日已存在的 pending")
+            except Exception as _e_dd:
+                print(f"[bt_nightly] 送單前去重讀取失敗，fail-closed 不建單：{type(_e_dd).__name__}")
+                ins, picked = [], []
+                _unknown_list = ["pending_dedupe_unknown(DB_READ_FAILED)"]
         if ins:
             sb.table("system_portfolio").insert(ins).execute()
     else:
@@ -10032,7 +10092,22 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
         _snap.mark("picked", lambda: [{"symbol": s_["symbol"], "rule": s_.get("rule")} for s_ in picked])
         _snap.mark("counts", lambda: {"entered": len(entered), "closed": len(closed_msgs), "cancelled": cancelled,
                                       "open_after": len(still_open) + len(picked)})
-    _log(sb, "bt_nightly", run_date, len(picked), len(entered) + len(closed_msgs), gate_status, note)
+    if _unknown_list:
+        def _claim_fc(k_, v_):
+            if get_config(sb, f"bt_unknown_{k_}", ""):
+                return False
+            _setcfg(sb, f"bt_unknown_{k_}", v_)
+            return True
+        _io_fc = dict(claim=_claim_fc, read_state=lambda k_: get_config(sb, f"bt_unknown_{k_}", ""),
+                      write_state=lambda k_, v_: _setcfg(sb, f"bt_unknown_{k_}", v_),
+                      send=lambda t_: bool(_tg_send_telegram(t_)[0]))
+        _fin = _rgt.finish_unknown(sb, signal_date=as_of_s, run_date=run_date, unknown=_unknown_list, marker_fn=bt_build_marker,
+                                   parse_marker=bt_parse_marker, recent_runlog=_bt_recent_runlog, log=_log_raw, io=_io_fc,
+                                   run_id=_bt_run_id(), run_attempt=os.environ.get("GITHUB_RUN_ATTEMPT") or "1",
+                                   trigger=(_ctx or {}).get("trigger") or "", dry=dry)
+        note += f"｜🧱風控無法判定（第{_fin['attempt_no']}次）：{'、'.join(_unknown_list)}"
+    else:
+        _log(sb, "bt_nightly", run_date, len(picked), len(entered) + len(closed_msgs), gate_status, note)
     lines = [f"🐉 [{run_date}] 回測規則夜間作業（穿山惡龍 MA{cfg['ma_n']}＋爆量回檔＋營收動能＋舊評分修復版）", note]
     _rgi = info.get("regime") or {}
     if _rgi.get("flags_true") is not None and info.get("regime_dropped"):
