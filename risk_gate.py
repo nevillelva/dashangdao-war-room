@@ -16,6 +16,7 @@ reason_code 不合併成通用錯誤，才能分辨原因。
 import json
 import math
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 ENV_SWITCH = "BT_RISK_FAIL_CLOSED"
@@ -137,8 +138,7 @@ def eval_cooldown(sb, cfg, as_of, trade_type):
                 .gte("entry_date", cut).execute().data)
     except Exception:  # noqa: BLE001
         return _gate(CTRL_COOLDOWN, "unknown", "COOLDOWN_READ_FAILED"), set()
-    if rows is None:
-        rows = []
+    # PR #19：只有合法 list（含空 list）才算讀取成功；data=None 不能證明「近期沒有進場」
     if not isinstance(rows, list) or any(not isinstance(x, dict) or not x.get("symbol") for x in rows):
         return _gate(CTRL_COOLDOWN, "unknown", "COOLDOWN_DATA_INVALID"), set()
     return _gate(CTRL_COOLDOWN, "ok"), {str(x["symbol"]) for x in rows}
@@ -284,12 +284,25 @@ def machine_gates(gates):
 
 
 # ------------------------------------------------------------------ 送單前去重
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+class PendingDataInvalid(ValueError):
+    """送單前去重讀到的 pending 資料格式異常（含 data=None），結果未知。"""
+
+
 def dedupe_pending(sb, trade_type, ins, signal_date):
-    """建立前重新讀取同訊號日 pending，丟掉已存在的同標的；讀取失敗就丟例外（fail-closed：不盲目建單）。"""
+    """建立前重新讀取同訊號日 pending，丟掉已存在的同標的；讀取失敗就丟例外（fail-closed：不盲目建單）。
+    PR #19：只有合法 list（含空 list）才算讀取成功；None／非 list／元素非 dict 或缺有效 symbol → PendingDataInvalid。"""
     if not ins:
         return ins
     rows = (sb.table("system_portfolio").select("symbol,entry_date").eq("trade_type", trade_type)
-            .eq("status", "pending").execute().data) or []
+            .eq("status", "pending").execute().data)
+    # entry_date 也必須是有效日期字串：無效時同標的會被當成「尚未存在」而重複建單（GPT 第三方審查）
+    if not isinstance(rows, list) or any(not isinstance(r, dict) or not r.get("symbol")
+                                         or not isinstance(r.get("entry_date"), str)
+                                         or not _DATE_RE.match(r["entry_date"]) for r in rows):
+        raise PendingDataInvalid("PENDING_DATA_INVALID")
     have = {str(r.get("symbol")) for r in rows if str(r.get("entry_date"))[:10] == str(signal_date)[:10]}
     return [r for r in ins if str(r["symbol"]) not in have]
 
