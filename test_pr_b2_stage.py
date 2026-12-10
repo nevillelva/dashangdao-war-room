@@ -26,7 +26,15 @@ FAIL_PEND = [False]
 PEND_MODE = ["raise"]
 
 
+INSERTS = []          # 每次 system_portfolio.insert(...).execute() 寫入的列（新單寫入路徑的唯一出口）
+
+
 class Q(T.FakeQuery):
+    def insert(self, rows):
+        if self.t == "system_portfolio":
+            self._ins_rows = rows if isinstance(rows, list) else [rows]
+        return super().insert(rows)
+
     def select(self, *a, **k):
         if FAIL_PEND[0] and self.t == "system_portfolio" and a and a[0] == "symbol,entry_date,strategy_tag":
             self._boom = True
@@ -37,6 +45,8 @@ class Q(T.FakeQuery):
             if PEND_MODE[0] == "none":
                 return type("R", (), {"data": None})()      # 回傳格式異常：data=None（不是空 list）
             raise RuntimeError("pending read failed")
+        if getattr(self, "_ins_rows", None) is not None:
+            INSERTS.append([dict(r) for r in self._ins_rows])
         return super().execute()
 
 
@@ -124,6 +134,36 @@ ck("M1N-d 不寫正常完成列", not done())
 ck("M1N-e 發一次 unknown 告警", len([m for m in T.TG if "風險控制無法判定" in m]) == 1, T.TG)
 ck("M1N-f 出場/成交照常（S 夜掛單已成交）", any(x["status"] == "holding" for x in sb.db["system_portfolio"]))
 PEND_MODE[0] = "raise"
+
+# ---------- 第三輪：確定性擋單（同一晚、同一批候選；對照組先證明「本來一定會建新單」）
+# 對照組：pending 讀取正常 → 必須建立新單，記下被選中的候選標的
+sb = reset(); INSERTS.clear(); night(sb, S, run_id="ctl")
+ctl_calls = len(INSERTS)
+ctl_rows = [r for call in INSERTS for r in call]
+ctl_syms = sorted({str(r["symbol"]) for r in ctl_rows})
+ck("D0 對照：同一晚 pending 讀取正常 → 新單寫入呼叫 ≥1、建立新單 ≥1", ctl_calls >= 1 and len(ctl_syms) >= 1,
+   (len(INSERTS), ctl_syms))
+ck("D0b 對照：寫正常完成列、無 blocked_unknown", done() and not backup("OPEN_PENDING_READ_FAILED"))
+# 實驗組：同一晚、同一批候選，pending 讀取回傳 data=None
+sb = reset(); INSERTS.clear(); FAIL_PEND[0] = True; PEND_MODE[0] = "none"
+try:
+    night(sb, S, run_id="exp"); crashed = None
+except Exception as e:   # noqa: BLE001
+    crashed = type(e).__name__
+exp_rows = [r for call in INSERTS for r in call]
+print(f"     新單寫入：對照組 insert 呼叫 {ctl_calls} 次、{len(ctl_rows)} 列（{','.join(ctl_syms)}）／實驗組 insert 呼叫 {len(INSERTS)} 次、{len(exp_rows)} 列")
+ck("D1 不崩潰", crashed is None, crashed)
+ck("D2 新單寫入呼叫次數 = 0", len(INSERTS) == 0, len(INSERTS))
+ck("D3 對照組選中的候選標的皆未建立新單", not ({str(x["symbol"]) for x in pend(sb)} & set(ctl_syms)), [x["symbol"] for x in pend(sb)])
+ck("D4 資料表中沒有任何 pending", not pend(sb))
+ck("D5 寫 blocked_unknown，reason 為 OPEN_PENDING_READ_FAILED", backup("OPEN_PENDING_READ_FAILED"), T.RUNLOG[-2:])
+ck("D6 沒有正常完成紀錄", not done())
+ck("D7 unknown 告警恰 1 則", len([m for m in T.TG if "風險控制無法判定" in m]) == 1, T.TG)
+PEND_MODE[0] = "raise"; FAIL_PEND[0] = False
+# 實驗組恢復正常讀取，再跑同一晚 → 必須能建立相同候選的新單（證明擋單原因只是讀取失敗）
+INSERTS.clear(); night(sb, S, run_id="exp-recover")
+ck("D8 恢復正常讀取 → 相同候選建立新單", sorted({str(r["symbol"]) for c in INSERTS for r in c}) == ctl_syms,
+   sorted({str(r["symbol"]) for c in INSERTS for r in c}))
 
 # ---------- M3：參數來源不一致
 STRICT = dict(BASE, sector_cap=1, max_new_per_day=1)
