@@ -302,6 +302,7 @@ jobs:
           INTRADAY_KBAR_TEST_MINUTES: ${{ github.event.inputs.test_minutes }}
           DIAG_SYMBOL: ${{ github.event.inputs.diag_symbol }}
           BT_DRY_RUN: ${{ github.event.inputs.bt_dry_run }}
+          BT_RISK_FAIL_CLOSED: "1"   # WIN-01：swing_bt 新單風控 fail-closed（2026-12-10 使用者核准啟用；關閉＝刪除此行）
           PREMARKET_DRY: ${{ github.event.inputs.premarket_mode == 'dry' && '1' || '' }}
           PREMARKET_FORCE: ${{ github.event.inputs.premarket_mode == 'force' && '1' || '' }}
           BACKFILL_SHARES_BATCH_SIZE: ${{ github.event.inputs.backfill_shares_batch_size }}
