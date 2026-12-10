@@ -76,6 +76,18 @@ try:
     rg.dedupe_pending(USB("raise"), "swing_bt", INS, "2026-12-08")
 except Exception as e:  # noqa: BLE001
     ck("DD3c 查詢例外 → 非 PendingDataInvalid（記為 DB_READ_FAILED）", not isinstance(e, rg.PendingDataInvalid))
+# GPT 第三方審查：entry_date 無效時同標的可能被當成「尚未存在」而重複建單 → 必須 fail-closed
+for lbl, ed in [("entry_date=None", None), ("entry_date 空字串", ""), ("entry_date 格式錯誤", "12/08/2026"),
+                ("entry_date 非日期字串", "abc"), ("entry_date 數字", 20261208)]:
+    try:
+        rg.dedupe_pending(USB("rows", [{"symbol": "2330", "entry_date": ed}]), "swing_bt", INS, "2026-12-08"); raised = False
+    except rg.PendingDataInvalid:
+        raised = True
+    except Exception:  # noqa: BLE001
+        raised = False
+    ck(f"DD5 同標的 {lbl} → PendingDataInvalid（不得當成不存在而重建）", raised)
+ck("DD6 entry_date 含時間仍視為有效", [r["symbol"] for r in rg.dedupe_pending(
+    USB("rows", [{"symbol": "2330", "entry_date": "2026-12-08T00:00:00"}]), "swing_bt", INS, "2026-12-08")] == ["2317"])
 ck("DD4 沒有要建的單時不讀取（維持既有行為）", rg.dedupe_pending(USB("raise"), "swing_bt", [], "2026-12-08") == [])
 
 # ======================================================== 整夜層

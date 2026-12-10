@@ -16,6 +16,7 @@ reason_code 不合併成通用錯誤，才能分辨原因。
 import json
 import math
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 ENV_SWITCH = "BT_RISK_FAIL_CLOSED"
@@ -283,6 +284,9 @@ def machine_gates(gates):
 
 
 # ------------------------------------------------------------------ 送單前去重
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
 class PendingDataInvalid(ValueError):
     """送單前去重讀到的 pending 資料格式異常（含 data=None），結果未知。"""
 
@@ -294,7 +298,10 @@ def dedupe_pending(sb, trade_type, ins, signal_date):
         return ins
     rows = (sb.table("system_portfolio").select("symbol,entry_date").eq("trade_type", trade_type)
             .eq("status", "pending").execute().data)
-    if not isinstance(rows, list) or any(not isinstance(r, dict) or not r.get("symbol") for r in rows):
+    # entry_date 也必須是有效日期字串：無效時同標的會被當成「尚未存在」而重複建單（GPT 第三方審查）
+    if not isinstance(rows, list) or any(not isinstance(r, dict) or not r.get("symbol")
+                                         or not isinstance(r.get("entry_date"), str)
+                                         or not _DATE_RE.match(r["entry_date"]) for r in rows):
         raise PendingDataInvalid("PENDING_DATA_INVALID")
     have = {str(r.get("symbol")) for r in rows if str(r.get("entry_date"))[:10] == str(signal_date)[:10]}
     return [r for r in ins if str(r["symbol"]) not in have]
