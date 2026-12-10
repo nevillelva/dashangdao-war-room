@@ -9911,8 +9911,8 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
         if _fc:
             # 【PR-B】fail-closed 路徑（BT_RISK_FAIL_CLOSED=1 才進來；預設關閉＝走下方舊路徑，行為不變）。
             # 四項風險控制各自獨立評估：任一項無法判定 → 不建新 pending、不寫完成列（見 risk_gate.finish_unknown）。
-            _pend_now = (sb.table("system_portfolio").select("symbol,entry_date,strategy_tag").eq("trade_type", bts.TRADE_TYPE)
-                         .eq("status", "pending").execute().data) or []
+            # 【PR-B2 M1】讀取現有 pending 失敗不再讓整段崩潰：改判 unknown，照常計入補派與告警
+            _pend_ok_fc, _pend_now = _rgt.read_open_pending(sb, bts.TRADE_TYPE)
             _cfg_state, _raw_cfg_fc = "ok", {}
             _stc, _rawc = _rgt.strict_read(sb, "bt_strategy_config")
             if _stc == "read_failed":
@@ -9923,6 +9923,13 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
                     _cfg_state = "invalid"
                 elif _psc == "ok":
                     _raw_cfg_fc = _objc
+            # 【PR-B2 M3】本晚實際使用的參數（cfg，來自 fail-open 讀取）必須與嚴格讀到的設定一致，否則不可信
+            if _cfg_state == "ok":
+                try:
+                    if bts.merge_cfg(_raw_cfg_fc) != cfg:
+                        _cfg_state = "inconsistent"
+                except Exception:  # noqa: BLE001
+                    _cfg_state = "invalid"
             _res_fc = _rgt.evaluate_all(sb, cfg, _cfg_state, _raw_cfg_fc, sigs, as_of, run_date, still_open, _pend_now,
                                         bts, __import__("risk_budget"), datetime.now(timezone.utc))
             sigs, recently = _res_fc["sigs"], _res_fc["recently"]
@@ -9930,7 +9937,8 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
             recently |= {str(x["symbol"]) for x in _pend_now} | {str(h["symbol"]) for h in still_open}
             _already_today = sum(1 for x in _pend_now if str(x.get("entry_date"))[:10] == as_of_s)
             _already_syms = [str(x["symbol"]) for x in _pend_now if str(x.get("entry_date"))[:10] == as_of_s]
-            _status_fc, _unknown_list = _rgt.decide(_res_fc["gates"])
+            _status_fc, _unknown_list = _rgt.decide(
+                _res_fc["gates"], () if _pend_ok_fc else ("pending_read_unknown(OPEN_PENDING_READ_FAILED)",))
             info["risk_gates"] = _rgt.machine_gates(_res_fc["gates"])
             if _res_fc["cap_dropped"]:
                 info["cap_dropped"] = [{"symbol": d_[0]["symbol"], "why": d_[1]} for d_ in _res_fc["cap_dropped"]]

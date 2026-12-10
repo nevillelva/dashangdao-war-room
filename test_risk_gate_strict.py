@@ -228,6 +228,33 @@ r = run_all(mk(), state="read_failed")
 ck("風險參數不可信→四項 unknown", rg.decide(r["gates"])[0] == "unknown" and len(rg.decide(r["gates"])[1]) == 4)
 ck("machine_gates 無設定值", all(set(g) <= {"name", "status", "reason_code"} for g in rg.machine_gates(r["gates"])))
 
+# ---- PR-B2：pending 讀取、decide 額外 unknown、參數不一致
+fk = mk(); fk.tables["system_portfolio"] = [{"symbol": "2330", "entry_date": "2026-12-08", "status": "pending", "trade_type": "swing_bt"}]
+ok_, rows_ = rg.read_open_pending(fk, "swing_bt")
+ck("B2 pending 讀取正常", ok_ and [r["symbol"] for r in rows_] == ["2330"])
+fk.fail.add("system_portfolio")
+ck("B2 pending 讀取失敗 → (False, [])，不丟例外", rg.read_open_pending(fk, "swing_bt") == (False, []))
+fk = mk(); fk.override["system_portfolio"] = [{"entry_date": "2026-12-08"}]
+ck("B2 pending 格式不對 → False", rg.read_open_pending(fk, "swing_bt")[0] is False)
+# PR #18 第二輪：只有合法 list（含空 list）才算讀取成功；None／非 list／元素不完整一律失敗
+fk = mk(); fk.tables["system_portfolio"] = []
+ck("B2r2-1 正常空 list → 成功", rg.read_open_pending(fk, "swing_bt") == (True, []))
+fk = mk(); fk.tables["system_portfolio"] = [{"symbol": "2330", "entry_date": "2026-12-08", "status": "pending", "trade_type": "swing_bt"}]
+ck("B2r2-2 正常非空 list → 成功", rg.read_open_pending(fk, "swing_bt")[0] is True)
+for _lbl, _val in [("data=None", None), ("data={}", {}), ("data=字串", "x"),
+                   ("元素非 dict", [{"symbol": "2330"}, "x"]), ("缺 symbol", [{"symbol": "2330"}, {"entry_date": "2026-12-08"}]),
+                   ("symbol 空字串", [{"symbol": ""}])]:
+    fk = mk(); fk.override["system_portfolio"] = _val
+    ck(f"B2r2 {_lbl} → (False, [])", rg.read_open_pending(fk, "swing_bt") == (False, []), rg.read_open_pending(fk, "swing_bt"))
+fk = mk(); fk.tables["system_portfolio"] = closed_rows(20, 1.0)
+_g = run_all(fk)["gates"]
+st_, unk_ = rg.decide(_g, ("pending_read_unknown(OPEN_PENDING_READ_FAILED)",))
+ck("B2 decide：額外 unknown 會阻擋", st_ == "unknown" and unk_ == ["pending_read_unknown(OPEN_PENDING_READ_FAILED)"])
+ck("B2 decide：無額外時維持原判定", rg.decide(_g)[0] == "ok")
+r_ = run_all(mk(), state="inconsistent")
+st_, unk_ = rg.decide(r_["gates"])
+ck("B2 參數不一致 → 四項 CONFIG_INCONSISTENT", st_ == "unknown" and len(unk_) == 4 and all("CONFIG_INCONSISTENT" in u for u in unk_), unk_)
+
 # ---- 送單前去重
 fk = mk(); fk.tables["system_portfolio"] = [{"symbol": "2330", "entry_date": "2026-12-08", "status": "pending", "trade_type": "swing_bt"}]
 out = rg.dedupe_pending(fk, "swing_bt", [{"symbol": "2330"}, {"symbol": "2317"}], "2026-12-08")
