@@ -10062,7 +10062,8 @@ def stage_bt_nightly(sb, name_map=None, force=False, old_cands=None, old_skip=Fa
             except Exception as _e_dd:
                 print(f"[bt_nightly] 送單前去重讀取失敗，fail-closed 不建單：{type(_e_dd).__name__}")
                 ins, picked = [], []
-                _unknown_list = ["pending_dedupe_unknown(DB_READ_FAILED)"]
+                _unknown_list = ["pending_dedupe_unknown(" + ("PENDING_DATA_INVALID" if isinstance(_e_dd, _rgt.PendingDataInvalid)
+                                                              else "DB_READ_FAILED") + ")"]
         if ins:
             sb.table("system_portfolio").insert(ins).execute()
     else:

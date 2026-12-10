@@ -137,8 +137,7 @@ def eval_cooldown(sb, cfg, as_of, trade_type):
                 .gte("entry_date", cut).execute().data)
     except Exception:  # noqa: BLE001
         return _gate(CTRL_COOLDOWN, "unknown", "COOLDOWN_READ_FAILED"), set()
-    if rows is None:
-        rows = []
+    # PR #19：只有合法 list（含空 list）才算讀取成功；data=None 不能證明「近期沒有進場」
     if not isinstance(rows, list) or any(not isinstance(x, dict) or not x.get("symbol") for x in rows):
         return _gate(CTRL_COOLDOWN, "unknown", "COOLDOWN_DATA_INVALID"), set()
     return _gate(CTRL_COOLDOWN, "ok"), {str(x["symbol"]) for x in rows}
@@ -284,12 +283,19 @@ def machine_gates(gates):
 
 
 # ------------------------------------------------------------------ 送單前去重
+class PendingDataInvalid(ValueError):
+    """送單前去重讀到的 pending 資料格式異常（含 data=None），結果未知。"""
+
+
 def dedupe_pending(sb, trade_type, ins, signal_date):
-    """建立前重新讀取同訊號日 pending，丟掉已存在的同標的；讀取失敗就丟例外（fail-closed：不盲目建單）。"""
+    """建立前重新讀取同訊號日 pending，丟掉已存在的同標的；讀取失敗就丟例外（fail-closed：不盲目建單）。
+    PR #19：只有合法 list（含空 list）才算讀取成功；None／非 list／元素非 dict 或缺有效 symbol → PendingDataInvalid。"""
     if not ins:
         return ins
     rows = (sb.table("system_portfolio").select("symbol,entry_date").eq("trade_type", trade_type)
-            .eq("status", "pending").execute().data) or []
+            .eq("status", "pending").execute().data)
+    if not isinstance(rows, list) or any(not isinstance(r, dict) or not r.get("symbol") for r in rows):
+        raise PendingDataInvalid("PENDING_DATA_INVALID")
     have = {str(r.get("symbol")) for r in rows if str(r.get("entry_date"))[:10] == str(signal_date)[:10]}
     return [r for r in ins if str(r["symbol"]) not in have]
 
