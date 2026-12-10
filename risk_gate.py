@@ -113,14 +113,13 @@ def check_authorization(auth, now_utc):
 
 
 def read_open_pending(sb, trade_type):
-    """讀取現有 pending（同時持倉與名額計算用）。回傳 (ok, rows)；讀取失敗或格式不對 → (False, [])，由呼叫端判 unknown，不丟例外。"""
+    """讀取現有 pending（同時持倉與名額計算用）。回傳 (ok, rows)；讀取失敗或格式不對 → (False, [])，由呼叫端判 unknown，不丟例外。
+    只有合法 list（含空 list）才算成功：data=None 不能證明「沒有 pending」，一律視為讀取失敗（PR #18 第二輪）。"""
     try:
         rows = (sb.table("system_portfolio").select("symbol,entry_date,strategy_tag").eq("trade_type", trade_type)
                 .eq("status", "pending").execute().data)
     except Exception:  # noqa: BLE001
         return False, []
-    if rows is None:
-        rows = []
     if not isinstance(rows, list) or any(not isinstance(x, dict) or not x.get("symbol") for x in rows):
         return False, []
     return True, rows

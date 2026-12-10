@@ -23,6 +23,7 @@ def ck(n, c, x=""):
         print("ok  ", n)
 
 FAIL_PEND = [False]
+PEND_MODE = ["raise"]
 
 
 class Q(T.FakeQuery):
@@ -33,6 +34,8 @@ class Q(T.FakeQuery):
 
     def execute(self):
         if getattr(self, "_boom", False):
+            if PEND_MODE[0] == "none":
+                return type("R", (), {"data": None})()      # 回傳格式異常：data=None（不是空 list）
             raise RuntimeError("pending read failed")
         return super().execute()
 
@@ -101,7 +104,26 @@ for i in (2, 3, 4):
         night(sb, day2, run_id=f"m1{i}")
     except Exception:   # noqa: BLE001
         pass
-ck("M1g 計入補派，第 4 次用盡", [r for r in T.RUNLOG if r[0] == "bt_nightly" and r[3] == "unknown_exhausted"])
+_blk = [r for r in T.RUNLOG if r[0] == "bt_nightly_backup" and r[3] == "blocked_unknown"]
+_exh = [r for r in T.RUNLOG if r[0] == "bt_nightly" and r[3] == "unknown_exhausted"]
+ck("M1g 補派計數精確：blocked_unknown 4 列、unknown_exhausted 恰 1 列", len(_blk) == 4 and len(_exh) == 1, (len(_blk), len(_exh)))
+ck("M1h 用盡告警恰 1 則", len([m for m in T.TG if "自動補派已達上限" in m]) == 1)
+
+# ---------- M1-None：pending 讀取回傳 data=None（PR #18 第二輪）
+sb = reset(); night(sb, S)
+ck("M1N 前置：S 夜有掛單", len(pend(sb)) >= 1)
+T.RUNLOG.clear(); T.TG.clear(); FAIL_PEND[0] = True; PEND_MODE[0] = "none"
+try:
+    night(sb, day2, run_id="m1n"); crashed = None
+except Exception as e:   # noqa: BLE001
+    crashed = type(e).__name__
+ck("M1N-a 不崩潰", crashed is None, crashed)
+ck("M1N-b 不建新單", not pend(sb, day2), len(pend(sb, day2)))
+ck("M1N-c 寫 blocked_unknown（OPEN_PENDING_READ_FAILED）", backup("OPEN_PENDING_READ_FAILED"), T.RUNLOG[-2:])
+ck("M1N-d 不寫正常完成列", not done())
+ck("M1N-e 發一次 unknown 告警", len([m for m in T.TG if "風險控制無法判定" in m]) == 1, T.TG)
+ck("M1N-f 出場/成交照常（S 夜掛單已成交）", any(x["status"] == "holding" for x in sb.db["system_portfolio"]))
+PEND_MODE[0] = "raise"
 
 # ---------- M3：參數來源不一致
 STRICT = dict(BASE, sector_cap=1, max_new_per_day=1)

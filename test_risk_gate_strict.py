@@ -236,6 +236,16 @@ fk.fail.add("system_portfolio")
 ck("B2 pending 讀取失敗 → (False, [])，不丟例外", rg.read_open_pending(fk, "swing_bt") == (False, []))
 fk = mk(); fk.override["system_portfolio"] = [{"entry_date": "2026-12-08"}]
 ck("B2 pending 格式不對 → False", rg.read_open_pending(fk, "swing_bt")[0] is False)
+# PR #18 第二輪：只有合法 list（含空 list）才算讀取成功；None／非 list／元素不完整一律失敗
+fk = mk(); fk.tables["system_portfolio"] = []
+ck("B2r2-1 正常空 list → 成功", rg.read_open_pending(fk, "swing_bt") == (True, []))
+fk = mk(); fk.tables["system_portfolio"] = [{"symbol": "2330", "entry_date": "2026-12-08", "status": "pending", "trade_type": "swing_bt"}]
+ck("B2r2-2 正常非空 list → 成功", rg.read_open_pending(fk, "swing_bt")[0] is True)
+for _lbl, _val in [("data=None", None), ("data={}", {}), ("data=字串", "x"),
+                   ("元素非 dict", [{"symbol": "2330"}, "x"]), ("缺 symbol", [{"symbol": "2330"}, {"entry_date": "2026-12-08"}]),
+                   ("symbol 空字串", [{"symbol": ""}])]:
+    fk = mk(); fk.override["system_portfolio"] = _val
+    ck(f"B2r2 {_lbl} → (False, [])", rg.read_open_pending(fk, "swing_bt") == (False, []), rg.read_open_pending(fk, "swing_bt"))
 fk = mk(); fk.tables["system_portfolio"] = closed_rows(20, 1.0)
 _g = run_all(fk)["gates"]
 st_, unk_ = rg.decide(_g, ("pending_read_unknown(OPEN_PENDING_READ_FAILED)",))
