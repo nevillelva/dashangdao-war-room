@@ -105,7 +105,13 @@ def scenario(extra, rid, dedupe_override=None):
 
 
 def blocked_rows(log, code):
-    return [r for r in log if r[0] == "bt_nightly_backup" and r[3] == "blocked_unknown" and code in str(r[4])]
+    """精確辨識：全部 bt_nightly_backup/blocked_unknown 列必須恰一筆，且解析後 kind==blocked、unknown_controls 完全等於 pending_dedupe_unknown(code)。"""
+    rows = [r for r in log if r[0] == "bt_nightly_backup" and r[3] == "blocked_unknown"]
+    if len(rows) != 1:
+        return []
+    m = T.ns["bt_parse_marker"](rows[0][4]) or {}
+    ok = m.get("kind") == "blocked" and m.get("unknown_controls") == f"pending_dedupe_unknown({code})"
+    return rows if ok else []
 
 
 def completion_rows(log):
