@@ -284,7 +284,28 @@ def machine_gates(gates):
 
 
 # ------------------------------------------------------------------ 送單前去重
-_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+# PR #21（R11）：日期部分必須完整為 YYYY-MM-DD（ASCII 數字）且為真實日曆日期；
+# 允許的尾綴只有 PR #19 已決定的時間格式（T時:分[:秒[.小數]]），其他尾綴一律無效。
+# 舊版只比對開頭，會放行 "2026-12-12x"、"2026-13-45"、"2026-02-30"。
+_ENTRY_DATE_RE = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2})(T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]+)?)?)?")
+
+
+def _valid_entry_date(s):
+    if not isinstance(s, str):
+        return False
+    m = _ENTRY_DATE_RE.fullmatch(s)
+    if not m:
+        return False
+    fmts = ["%Y-%m-%d"] if not m.group(2) else [
+        "%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f"]
+    for f in fmts:
+        try:
+            datetime.strptime(s, f)
+            return True
+        except ValueError:
+            continue
+    return False
 
 
 class PendingDataInvalid(ValueError):
@@ -300,8 +321,7 @@ def dedupe_pending(sb, trade_type, ins, signal_date):
             .eq("status", "pending").execute().data)
     # entry_date 也必須是有效日期字串：無效時同標的會被當成「尚未存在」而重複建單（GPT 第三方審查）
     if not isinstance(rows, list) or any(not isinstance(r, dict) or not r.get("symbol")
-                                         or not isinstance(r.get("entry_date"), str)
-                                         or not _DATE_RE.match(r["entry_date"]) for r in rows):
+                                         or not _valid_entry_date(r.get("entry_date")) for r in rows):
         raise PendingDataInvalid("PENDING_DATA_INVALID")
     have = {str(r.get("symbol")) for r in rows if str(r.get("entry_date"))[:10] == str(signal_date)[:10]}
     return [r for r in ins if str(r["symbol"]) not in have]
