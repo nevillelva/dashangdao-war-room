@@ -208,6 +208,121 @@ with ThreadPoolExecutor(8) as ex:
     pr = list(ex.map(lambda _: bo.exit_trade(Ar, "X", mid.index[0], bo.EXIT_RULES[KEY]), range(200)))
 check("平行 8 執行緒×200 次結果一致", len(set(pr)) == 1 and pr[0] == res[0], set(pr))
 
+# ===== B-1.2：原始 DataFrame 非數值價格（GPT 第十輪）＝從原始輸入注入，不在 Arrays 之後改 =====
+import copy as _copy
+
+RAW_BADS = ["abc", "", None, np.nan, np.inf, 0, -1, "1,000"]   # 字串／空字串／None／NaN／Inf／零／負值／不可轉字串
+RAW_CONV = ["96", " 96.0 "]                                        # 可合法轉換的數值字串：須維持原值
+COLS = ["Open", "High", "Low", "Close"]
+
+
+def raw_frame(bar, n_after=20, rows_pre=None):
+    rows = [(99, 100, 98, 99), bar] + [(96, 97, 95, 96)] * n_after
+    df = pd.DataFrame(rows, columns=COLS, index=pd.bdate_range("2025-01-01", periods=len(rows)))
+    return df.astype(object)                                       # 原始輸入以 object 形式進入
+
+
+def inject(df, row, col, val):
+    f = df.copy(); f.iloc[row, COLS.index(col)] = val
+    return f
+
+
+def raw_exit(df):
+    """回傳出場結果；若入口拋例外，回傳 ('EXC', 例外名)，讓每項檢查各自記錄而不中止腳本。"""
+    try:
+        A_ = bo.Arrays({"X": df})
+        return bo.exit_trade(A_, "X", df.index[0], bo.EXIT_RULES[KEY])
+    except Exception as e:  # noqa: BLE001
+        return ("EXC", type(e).__name__)
+
+
+# 1) Arrays 入口：每欄×每種壞值×三個位置 都不得拋例外
+exc = []
+ok_entry = 0
+for col in COLS:
+    for bad in RAW_BADS:
+        for row in (1, 2, 21):
+            f = inject(raw_frame((100, 101, 89.5, 96)), row, col, bad)
+            r_ = raw_exit(f)
+            if isinstance(r_, tuple) and r_ and r_[0] == "EXC":
+                exc.append((col, bad, row, r_[1]))
+            else:
+                ok_entry += 1
+check("Arrays 原始入口：4欄×8種壞值×3位置 不拋例外", not exc, exc[:3])
+
+# 2) 原始 DataFrame 不被修改（dtype 與內容保留）
+src = inject(raw_frame((100, 101, 89.5, 96)), 2, "High", "abc")
+snap = src.copy(deep=True)
+_ok2 = not (isinstance(raw_exit(src), tuple) and raw_exit(src)[0] == "EXC")
+check("原始 DataFrame 不被修改（且入口不中斷）", _ok2 and src.equals(snap) and src.iloc[2, 1] == "abc")
+
+# 3) 可合法轉換的數值字串：與對應純數字結果逐項一致（不得因字串而改變）
+for conv, num in [("96", 96.0), (" 96.0 ", 96.0)]:
+    base_df = raw_frame((100, 101, 89.5, 96))
+    f_conv = inject(base_df, 2, "Close", conv)
+    f_num = inject(base_df, 2, "Close", num)
+    _rc, _rn = raw_exit(f_conv), raw_exit(f_num)
+    check(f"可轉換數值字串 {conv!r} 與數字 {num} 結果一致", _rc == _rn and _rc is not None and _rc[0] != "EXC", (_rc, _rn))
+
+# 4) 出場後異常不影響已平倉（原始入口，四欄）
+for col in COLS:
+    for bad in RAW_BADS:
+        r = raw_exit(inject(raw_frame((100, 101, 89.5, 96)), 2, col, bad))
+        if r is None or r[0] == "EXC" or r[2] != "stop_loss" or r[1] != 1 or abs(r[0] - (-0.10585)) > 1e-9:
+            FAIL.append(f"出場後異常保留 {col} {bad!r}"); print("FAIL 出場後異常保留", col, repr(bad), r)
+check("出場後異常（4欄×8種）仍保留首日停損 −10.585%", not any(x.startswith("出場後異常保留") for x in FAIL))
+
+# 5) 出場當日或之前異常 → None（不誤判有效、不拼接）
+for col in COLS:
+    for bad in RAW_BADS:
+        r = raw_exit(inject(raw_frame((100, 101, 89.5, 96)), 1, col, bad))
+        if r is not None:
+            FAIL.append(f"出場日異常 {col} {bad!r}"); print("FAIL 出場日異常", col, repr(bad), r)
+check("進場日（出場當日）異常 → None（4欄×8種）", not any(x.startswith("出場日異常") for x in FAIL))
+
+# 6) build_panel 與 run_backtest 完整流程：不中斷、其他股票不受污染、原始輸入不被改
+pr, ch, rv = bo.synthetic(n=6, seed=5)
+clean = {k: v.copy() for k, v in pr.items()}
+dirty = {k: v.copy() for k, v in pr.items()}
+bad_sym = next(iter(dirty))
+for col in COLS:
+    x = dirty[bad_sym].copy().astype(object)
+    x.iloc[len(x) // 2, COLS.index(col)] = "abc"
+    dirty[bad_sym] = x
+dirty_snap = {k: v.copy(deep=True) for k, v in dirty.items()}
+start = next(iter(clean.values())).index[-1] - pd.DateOffset(years=3)
+try:
+    Pd, Fd = bo.build_panel(dirty, ch, rv, start); built = True
+except Exception as e:  # noqa: BLE001
+    built = False; Pd = None; print("build_panel 例外", type(e).__name__, e)
+check("build_panel 原始非數值輸入不中斷", built)
+if built:
+    Pc, Fc = bo.build_panel(clean, ch, rv, start)
+    good = [k for k in clean if k != bad_sym]
+    a = Pd[Pd["sym"].isin(good)].sort_values(["sym", "date"]).reset_index(drop=True)
+    b_ = Pc[Pc["sym"].isin(good)].sort_values(["sym", "date"]).reset_index(drop=True)
+    check("有效股票面板不受其他股票非數值污染", a.shape == b_.shape and np.allclose(a[["close", "open", "high", "low"]].values, b_[["close", "open", "high", "low"]].values, equal_nan=True))
+check("build_panel 後原始 DataFrame 未被修改", all(dirty[k].equals(dirty_snap[k]) for k in dirty))
+try:
+    rep = bo.run_backtest(dirty, ch, rv, eval_years=2, reps=20)
+    check("run_backtest 原始非數值輸入完整跑完", isinstance(rep, dict) and "buckets_old" in rep)
+except Exception as e:  # noqa: BLE001
+    check("run_backtest 原始非數值輸入完整跑完", False, f"{type(e).__name__}: {e}")
+
+# 7) Arrays 同源：非數值出現在原始入口也不拋例外（與 1) 重複保證）
+try:
+    bo.Arrays(dirty); check("Arrays(dirty 原始 dict) 不中斷", True)
+except Exception as e:  # noqa: BLE001
+    check("Arrays(dirty 原始 dict) 不中斷", False, repr(e))
+
+# 8) 平行與重複執行一致（原始入口）
+mid = inject(raw_frame((100, 101, 89.5, 96)), 2, "Close", "abc")
+res8 = [raw_exit(mid) for _ in range(20)]
+check("原始非數值入口重複 20 次一致", len(set(res8)) == 1, set(res8))
+with ThreadPoolExecutor(8) as ex:
+    pr8 = list(ex.map(lambda _: raw_exit(mid), range(160)))
+check("原始非數值入口平行 8 執行緒一致", len(set(pr8)) == 1 and pr8[0] == res8[0])
+
 # 逐筆對照表
 print("\n=== 逐筆對照（正式端 evaluate_exit vs 回測端）===")
 print("案例|正式進場|正式出場價|正式原因|正式日數|正式毛|正式淨|回測進場|回測出場價|回測原因|回測日數|回測毛|回測淨|-|結果")

@@ -55,9 +55,21 @@ def _rolling_run(flag):
     return out
 
 
+def normalize_ohlc(df):
+    """【B-1.2】原始行情價格欄正規化：Open/High/Low/Close 以 pd.to_numeric(errors='coerce') 轉型，
+    可合法轉換的數值（含可轉換字串）維持原值；不可轉換者（字串、空字串、'1,000' 等）變 NaN，依既有缺值規則處理。
+    回傳新 DataFrame，不修改輸入物件；不補 0、不補前後值、不刪列（日期不位移）。Inf/0/負值維持原值（由後續出場規則處理）。"""
+    out = df.copy()
+    for col in ("Open", "High", "Low", "Close"):
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce").astype(float)
+    return out
+
+
 def build_symbol_frame(df, chip=None, rev_rows=None, market_bull=None):
     """df：OHLCV(DatetimeIndex)。chip：DataFrame(index=日期, 欄 f_buy,t_buy) 或 None。rev_rows：[(year,month,revenue)] 或 None。
     market_bull：Series(index=日期, bool) 或 None（None→視為多頭）。回傳逐日特徵 DataFrame（含未來報酬欄，只供回測用）。"""
+    df = normalize_ohlc(df)                              # 【B-1.2】原始入口正規化（不改輸入）
     c, o, h, l, v = (df[k].astype(float) for k in ("Close", "Open", "High", "Low", "Volume"))
     F = pd.DataFrame(index=df.index)
     F["close"], F["open"], F["high"], F["low"], F["vol"] = c, o, h, l, v
@@ -158,6 +170,7 @@ def apply_overrides(score, market_bull, dump, overheated, reversal, gate):
 # ------------------------------------------------------------------ 面板
 def build_panel(prices, chips, revs, eval_start):
     """prices: {sym: df}；chips: {sym: DataFrame}；revs: {sym: rows}。回傳 (長表 P, regime_flags DataFrame)。"""
+    prices = {s_: normalize_ohlc(df_) for s_, df_ in prices.items()}   # 【B-1.2】面板與盤勢共用同一份正規化價格
     Fm = rg.regime_frame(prices)
     flags = rg.regime_flags(Fm)
     mbull = flags["up20"]
@@ -365,6 +378,7 @@ class Arrays:
     def __init__(self, prices):
         self.d = {}
         for s, df in prices.items():
+            df = normalize_ohlc(df)                      # 【B-1.2】原始入口正規化（不改輸入）
             c = df["Close"].astype(float)
             self.d[s] = {
                 "idx": df.index, "o": df["Open"].values.astype(float), "h": df["High"].values.astype(float),
@@ -542,6 +556,7 @@ def antichase_mask(P):
 
 def run_backtest(prices, chips, revs, eval_years=5, reps=400):
     t0 = time.time()
+    prices = {s_: normalize_ohlc(df_) for s_, df_ in prices.items()}   # 【B-1.2】整體流程入口：面板與出場陣列同一份資料
     last = max(df.index[-1] for df in prices.values())
     eval_start = last - pd.DateOffset(years=eval_years)
     P, flags = build_panel(prices, chips, revs, eval_start)
