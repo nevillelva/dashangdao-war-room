@@ -124,6 +124,90 @@ for t in range(n_cases):
         bad_n += not (b is not None and b[2] == fr["reason"] and b[1] == fr["days_held"] and abs(b[0] - fr["net_ret"]) < 1e-12)
 check(f"隨機合成 {n_cases} 筆與正式端逐筆一致", bad_n == 0, f"不一致 {bad_n}")
 
+# ===== B-1.1：出場後／出場前的異常價格（GPT 第九輪 High）=====
+from concurrent.futures import ThreadPoolExecutor
+BARS = {"反例停損": (100, 101, 89.5, 96), "停利": (100, 113, 99, 110), "雙觸及": (100, 113, 89, 96)}
+BADV = [np.nan, np.inf, -np.inf, 0, -1]
+
+
+def frame21(bar):
+    return mkdf([(99, 100, 98, 99), bar] + [(96, 97, 95, 96)] * 20)   # 訊號日 + 進場日(出場) + 20 根後續
+
+
+def formal_ref(df):
+    ent = df.iloc[1:]
+    r = bs.evaluate_exit(ent, float(ent["Open"].iloc[0]), TP, SL, HOLD)
+    return None if r is None else (r["net_ret"], r["days_held"], r["reason"])
+
+
+def eval_n(df):
+    A_ = bo.Arrays({"X": df})
+    P_ = pd.DataFrame({"date": [df.index[0]], "sym": ["X"]})
+    return bo.eval_trades(A_, P_, [0], bo.EXIT_RULES[KEY], df.index[1])["n"]
+
+
+miss = 0; ok21 = 0; tot = 0
+for nm, bar in BARS.items():
+    base = frame21(bar)
+    ref = formal_ref(base)
+    for day in (2, 20, 21):
+        for v in BADV:
+            f = base.copy(); f.iloc[day, 3] = v
+            r = back(f); tot += 1
+            same = (r is not None and ref is not None and r[2] == ref[2] and r[1] == ref[1] and abs(r[0] - ref[0]) < 1e-12 and eval_n(f) == 1)
+            if day == 21: ok21 += same
+            elif not same: miss += 1
+check("出場後異常（第2/20日×NaN/±Inf/0/負，3 種出場）全部保留已平倉樣本", miss == 0, f"漏計 {miss}")
+check("第21日異常（窗外）維持正常", ok21 == len(BARS) * len(BADV), ok21)
+check("驗證案例總數 3×3×5=45", tot == 45, tot)
+# 任一欄位異常、出場後：保留
+for col in range(4):
+    f = frame21(BARS["反例停損"]); f.iloc[3, col] = np.nan
+    check(f"出場後第{col+1}欄異常→已平倉保留", back(f) is not None and back(f)[2] == "stop_loss")
+# 異常在出場日或之前：不得判有效、不得拼接後續行情
+bad_entry = frame21(BARS["反例停損"]); bad_entry.iloc[1, 0] = np.nan          # 進場日開盤異常
+check("進場日異常→None", back(bad_entry) is None)
+for col in range(4):
+    f = frame21(BARS["反例停損"]); f.iloc[1, col] = np.nan                       # 出場當日任一欄異常
+    check(f"出場當日第{col+1}欄異常→None（不誤判有效）", back(f) is None, back(f))
+# 出場前異常：先平盤兩天、第3日才停損；第2日壞列 → None，且不可跳過壞列拼接第3日停損
+mid = mkdf([(99, 100, 98, 99), (100, 101, 99, 100), (100, 101, 99, 100), (100, 101, 89, 95)] + [(96, 97, 95, 96)] * 20)
+check("基準：第3日停損 days=3", back(mid)[1] == 3 and back(mid)[2] == "stop_loss")
+f = mid.copy(); f.iloc[2, 3] = np.nan
+check("出場前壞列→None（不跳過拼接後續停損）", back(f) is None, back(f))
+# 無異常到期、第20日壞列 → None；第21日壞列 → 仍到期
+exp = mkdf([S] + [(100, 101, 99, 100)] * 19 + [(100, 101, 99, 103)] + FLAT100)
+f = exp.copy(); f.iloc[20, 3] = np.nan
+check("第20日(到期日)壞列→None", back(f) is None, back(f))
+f = exp.copy(); f.iloc[21, 3] = np.nan
+check("第21日壞列→到期仍保留", back(f) is not None and back(f)[2] == "time_stop" and back(f)[1] == 20)
+# 型別安全：None / 字串 / 非數值
+fo = dfc.copy().astype(object); fo.iloc[3, 3] = None
+try:
+    r = back(fo.astype(float)); check("None（轉 float 為 NaN）出場後→保留", r is not None and r[2] == "stop_loss", r)
+except Exception as e:
+    check("None 型別安全", False, repr(e))
+Ax = bo.Arrays({"X": dfc})
+Ax.d["X"]["c"] = np.array(Ax.d["X"]["c"], dtype=object); Ax.d["X"]["c"][3] = "abc"
+try:
+    r = bo.exit_trade(Ax, "X", dfc.index[0], bo.EXIT_RULES[KEY])
+    check("非數值字串（出場後）不拋例外、保留已平倉", r is not None and r[2] == "stop_loss", r)
+except Exception as e:
+    check("非數值字串不拋例外", False, repr(e))
+Ax.d["X"]["o"] = np.array(Ax.d["X"]["o"], dtype=object); Ax.d["X"]["o"][1] = "abc"
+try:
+    check("非數值字串（進場日）→None", bo.exit_trade(Ax, "X", dfc.index[0], bo.EXIT_RULES[KEY]) is None)
+except Exception as e:
+    check("非數值字串（進場日）不拋例外", False, repr(e))
+# 不修改輸入、重複與平行一致
+Ar = bo.Arrays({"X": mid}); snap = {k: (v.copy() if hasattr(v, "copy") else v) for k, v in Ar.d["X"].items() if k in ("o", "h", "l", "c")}
+res = [bo.exit_trade(Ar, "X", mid.index[0], bo.EXIT_RULES[KEY]) for _ in range(20)]
+check("重複執行 20 次結果一致", len(set(res)) == 1, set(res))
+check("不修改輸入陣列", all(np.array_equal(Ar.d["X"][k], snap[k], equal_nan=True) for k in snap))
+with ThreadPoolExecutor(8) as ex:
+    pr = list(ex.map(lambda _: bo.exit_trade(Ar, "X", mid.index[0], bo.EXIT_RULES[KEY]), range(200)))
+check("平行 8 執行緒×200 次結果一致", len(set(pr)) == 1 and pr[0] == res[0], set(pr))
+
 # 逐筆對照表
 print("\n=== 逐筆對照（正式端 evaluate_exit vs 回測端）===")
 print("案例|正式進場|正式出場價|正式原因|正式日數|正式毛|正式淨|回測進場|回測出場價|回測原因|回測日數|回測毛|回測淨|-|結果")

@@ -392,12 +392,16 @@ def exit_trade_formal(A, sym, date, tp, sl, hold):
         return None
     j = min(len(a["c"]), e + int(hold))            # 判定最多只需 hold 根（含進場日）
     cols = {"Open": a["o"][e:j], "High": a["h"][e:j], "Low": a["l"][e:j], "Close": a["c"][e:j]}
-    rows = pd.DataFrame(cols, index=a["idx"][e:j])
+    rows = pd.DataFrame(cols, index=a["idx"][e:j]).apply(pd.to_numeric, errors="coerce")   # 非數值→NaN
+    # 第一筆異常 OHLC（NaN/Inf/≤0/非數值）之前的連續有效資料才可使用；不跳過壞列、不拼接其後行情。
+    # 異常出現前已出場者照常保留；尚未出場者（含出場日當天異常）回 None，不誤判為有效交易。
+    v = rows.values
+    bad = ~np.isfinite(v).all(axis=1) | (v <= 0).any(axis=1)
+    if bad.any():
+        rows = rows.iloc[:int(np.argmax(bad))]
+    if rows.empty:
+        return None
     E = float(rows["Open"].iloc[0])
-    if not np.isfinite(E) or E <= 0:
-        return None
-    if not np.isfinite(rows.values).all() or (rows.values <= 0).any():   # 窗內任何異常價格＝不使用該筆
-        return None
     r = _bt.evaluate_exit(rows, E, tp, sl, hold)
     if r is None or not np.isfinite(r["net_ret"]):
         return None
