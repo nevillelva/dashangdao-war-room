@@ -55,9 +55,21 @@ def _rolling_run(flag):
     return out
 
 
+def normalize_ohlc(df):
+    """【B-1.2】原始行情價格欄正規化：Open/High/Low/Close 以 pd.to_numeric(errors='coerce') 轉型，
+    可合法轉換的數值（含可轉換字串）維持原值；不可轉換者（字串、空字串、'1,000' 等）變 NaN，依既有缺值規則處理。
+    回傳新 DataFrame，不修改輸入物件；不補 0、不補前後值、不刪列（日期不位移）。Inf/0/負值維持原值（由後續出場規則處理）。"""
+    out = df.copy()
+    for col in ("Open", "High", "Low", "Close"):
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce").astype(float)
+    return out
+
+
 def build_symbol_frame(df, chip=None, rev_rows=None, market_bull=None):
     """df：OHLCV(DatetimeIndex)。chip：DataFrame(index=日期, 欄 f_buy,t_buy) 或 None。rev_rows：[(year,month,revenue)] 或 None。
     market_bull：Series(index=日期, bool) 或 None（None→視為多頭）。回傳逐日特徵 DataFrame（含未來報酬欄，只供回測用）。"""
+    df = normalize_ohlc(df)                              # 【B-1.2】原始入口正規化（不改輸入）
     c, o, h, l, v = (df[k].astype(float) for k in ("Close", "Open", "High", "Low", "Volume"))
     F = pd.DataFrame(index=df.index)
     F["close"], F["open"], F["high"], F["low"], F["vol"] = c, o, h, l, v
@@ -158,6 +170,7 @@ def apply_overrides(score, market_bull, dump, overheated, reversal, gate):
 # ------------------------------------------------------------------ 面板
 def build_panel(prices, chips, revs, eval_start):
     """prices: {sym: df}；chips: {sym: DataFrame}；revs: {sym: rows}。回傳 (長表 P, regime_flags DataFrame)。"""
+    prices = {s_: normalize_ohlc(df_) for s_, df_ in prices.items()}   # 【B-1.2】面板與盤勢共用同一份正規化價格
     Fm = rg.regime_frame(prices)
     flags = rg.regime_flags(Fm)
     mbull = flags["up20"]
@@ -365,6 +378,7 @@ class Arrays:
     def __init__(self, prices):
         self.d = {}
         for s, df in prices.items():
+            df = normalize_ohlc(df)                      # 【B-1.2】原始入口正規化（不改輸入）
             c = df["Close"].astype(float)
             self.d[s] = {
                 "idx": df.index, "o": df["Open"].values.astype(float), "h": df["High"].values.astype(float),
@@ -377,9 +391,44 @@ class Arrays:
             }
 
 
+def exit_trade_formal(A, sym, date, tp, sl, hold):
+    """【B-1】與正式端同口徑：選股日 date 的『次一交易日開盤』進場，進場日當天即判停損/停利，
+    持有天數含進場日，同根雙觸及先停損，跳空以開盤成交——全部委派 bt_strategy.evaluate_exit（不複製邏輯）。
+    回傳 dict(entry_price, exit_price, reason, days_held, gross_ret, net_ret, exit_date) 或 None
+    （無次日／價格異常／資料尾端不足且尚未觸發出場＝未完成交易，不列已平倉）。成本只在 evaluate_exit 內扣一次。"""
+    import bt_strategy as _bt
+    a = A.d[sym]
+    i = a["pos"].get(date)
+    if i is None:
+        return None
+    e = i + 1
+    if e >= len(a["c"]):
+        return None
+    j = min(len(a["c"]), e + int(hold))            # 判定最多只需 hold 根（含進場日）
+    cols = {"Open": a["o"][e:j], "High": a["h"][e:j], "Low": a["l"][e:j], "Close": a["c"][e:j]}
+    rows = pd.DataFrame(cols, index=a["idx"][e:j]).apply(pd.to_numeric, errors="coerce")   # 非數值→NaN
+    # 第一筆異常 OHLC（NaN/Inf/≤0/非數值）之前的連續有效資料才可使用；不跳過壞列、不拼接其後行情。
+    # 異常出現前已出場者照常保留；尚未出場者（含出場日當天異常）回 None，不誤判為有效交易。
+    v = rows.values
+    bad = ~np.isfinite(v).all(axis=1) | (v <= 0).any(axis=1)
+    if bad.any():
+        rows = rows.iloc[:int(np.argmax(bad))]
+    if rows.empty:
+        return None
+    E = float(rows["Open"].iloc[0])
+    r = _bt.evaluate_exit(rows, E, tp, sl, hold)
+    if r is None or not np.isfinite(r["net_ret"]):
+        return None
+    return dict(r, entry_price=E)
+
+
 def exit_trade(A, sym, date, rule):
     """以『選股日 date 的隔天收盤』為進場價，依 rule 出場。回傳 (淨報酬, 持有日數, 出場原因) 或 None（資料不足）。
-    rule：('live',) | ('hold', n) | ('tpsl', tp, sl, hold) | ('ma20', minhold, maxhold) | ('atr', mult, maxhold) | ('ma_conf', minhold, maxhold)"""
+    rule：('live',) | ('hold', n) | ('tpsl', tp, sl, hold) | ('tpsl_formal', tp, sl, hold)【次日開盤、與正式端一致】
+          | ('ma20', minhold, maxhold) | ('atr', mult, maxhold) | ('ma_conf', minhold, maxhold)"""
+    if rule[0] == "tpsl_formal":
+        r = exit_trade_formal(A, sym, date, rule[1], rule[2], rule[3])
+        return None if r is None else (r["net_ret"], r["days_held"], r["reason"])
     a = A.d[sym]
     i = a["pos"].get(date)
     if i is None:
@@ -493,7 +542,7 @@ EXIT_RULES = {
     "持有10日": ("hold", 10),
     "持有20日": ("hold", 20),
     "停利8%/停損8%/10日": ("tpsl", 0.08, 0.08, 10),
-    "停利12%/停損10%/20日": ("tpsl", 0.12, 0.10, 20),
+    "停利12%/停損10%/20日": ("tpsl_formal", 0.12, 0.10, 20),   # 【B-1】改為與正式端同口徑（次日開盤進場、含進場日、委派 evaluate_exit）
     "跌破MA20(滿2日後)": ("ma20", 2, 30),
     "ATR3倍移動停損": ("atr", 3.0, 30),
     "連2日收破MA10(滿3日後)": ("ma_conf", 3, 30),
@@ -507,6 +556,7 @@ def antichase_mask(P):
 
 def run_backtest(prices, chips, revs, eval_years=5, reps=400):
     t0 = time.time()
+    prices = {s_: normalize_ohlc(df_) for s_, df_ in prices.items()}   # 【B-1.2】整體流程入口：面板與出場陣列同一份資料
     last = max(df.index[-1] for df in prices.values())
     eval_start = last - pd.DateOffset(years=eval_years)
     P, flags = build_panel(prices, chips, revs, eval_start)
