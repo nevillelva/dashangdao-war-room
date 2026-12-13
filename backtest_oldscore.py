@@ -377,9 +377,40 @@ class Arrays:
             }
 
 
+def exit_trade_formal(A, sym, date, tp, sl, hold):
+    """【B-1】與正式端同口徑：選股日 date 的『次一交易日開盤』進場，進場日當天即判停損/停利，
+    持有天數含進場日，同根雙觸及先停損，跳空以開盤成交——全部委派 bt_strategy.evaluate_exit（不複製邏輯）。
+    回傳 dict(entry_price, exit_price, reason, days_held, gross_ret, net_ret, exit_date) 或 None
+    （無次日／價格異常／資料尾端不足且尚未觸發出場＝未完成交易，不列已平倉）。成本只在 evaluate_exit 內扣一次。"""
+    import bt_strategy as _bt
+    a = A.d[sym]
+    i = a["pos"].get(date)
+    if i is None:
+        return None
+    e = i + 1
+    if e >= len(a["c"]):
+        return None
+    j = min(len(a["c"]), e + int(hold))            # 判定最多只需 hold 根（含進場日）
+    cols = {"Open": a["o"][e:j], "High": a["h"][e:j], "Low": a["l"][e:j], "Close": a["c"][e:j]}
+    rows = pd.DataFrame(cols, index=a["idx"][e:j])
+    E = float(rows["Open"].iloc[0])
+    if not np.isfinite(E) or E <= 0:
+        return None
+    if not np.isfinite(rows.values).all() or (rows.values <= 0).any():   # 窗內任何異常價格＝不使用該筆
+        return None
+    r = _bt.evaluate_exit(rows, E, tp, sl, hold)
+    if r is None or not np.isfinite(r["net_ret"]):
+        return None
+    return dict(r, entry_price=E)
+
+
 def exit_trade(A, sym, date, rule):
     """以『選股日 date 的隔天收盤』為進場價，依 rule 出場。回傳 (淨報酬, 持有日數, 出場原因) 或 None（資料不足）。
-    rule：('live',) | ('hold', n) | ('tpsl', tp, sl, hold) | ('ma20', minhold, maxhold) | ('atr', mult, maxhold) | ('ma_conf', minhold, maxhold)"""
+    rule：('live',) | ('hold', n) | ('tpsl', tp, sl, hold) | ('tpsl_formal', tp, sl, hold)【次日開盤、與正式端一致】
+          | ('ma20', minhold, maxhold) | ('atr', mult, maxhold) | ('ma_conf', minhold, maxhold)"""
+    if rule[0] == "tpsl_formal":
+        r = exit_trade_formal(A, sym, date, rule[1], rule[2], rule[3])
+        return None if r is None else (r["net_ret"], r["days_held"], r["reason"])
     a = A.d[sym]
     i = a["pos"].get(date)
     if i is None:
@@ -493,7 +524,7 @@ EXIT_RULES = {
     "持有10日": ("hold", 10),
     "持有20日": ("hold", 20),
     "停利8%/停損8%/10日": ("tpsl", 0.08, 0.08, 10),
-    "停利12%/停損10%/20日": ("tpsl", 0.12, 0.10, 20),
+    "停利12%/停損10%/20日": ("tpsl_formal", 0.12, 0.10, 20),   # 【B-1】改為與正式端同口徑（次日開盤進場、含進場日、委派 evaluate_exit）
     "跌破MA20(滿2日後)": ("ma20", 2, 30),
     "ATR3倍移動停損": ("atr", 3.0, 30),
     "連2日收破MA10(滿3日後)": ("ma_conf", 3, 30),
