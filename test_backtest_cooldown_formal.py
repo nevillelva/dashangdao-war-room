@@ -47,6 +47,13 @@ def D(s):
     return dt.date.fromisoformat(s)
 
 
+def is_iso(s):
+    try:
+        return isinstance(s, str) and len(s) >= 10 and dt.date.fromisoformat(s[:10]) is not None and s[4] == "-"
+    except ValueError:
+        return False
+
+
 def plus(s, n):
     return (D(s) + dt.timedelta(days=n)).isoformat()
 
@@ -156,7 +163,7 @@ def run_case(cid, rows, sym, asof, typ=TT, days=20, expect="comparable", strat="
     assert cid not in IDS, f"Case ID 重複：{cid}"
     IDS.add(cid)
     before = copy.deepcopy(rows)
-    asof_f = D(asof) if isinstance(asof, str) and len(asof) == 10 and asof[4] == "-" else asof
+    asof_f = D(asof) if is_iso(asof) and len(asof) == 10 else asof
     if formal == "na":
         fv, fcode = "N/A", None
     else:
@@ -166,17 +173,24 @@ def run_case(cid, rows, sym, asof, typ=TT, days=20, expect="comparable", strat="
     mv = cf.verdict(res, sym)
     check(f"{cid} 輸入資料未被修改", rows == before)
     cons = consistency(fv, mv)
-    want = {"comparable": "一致", "both_unknown": "一致（皆無法判定）", "incomparable": "不可比較", "na": "不適用"}[expect]
+    if expect == "replay":      # 正式查詢無上界：含未來列時兩邊必然不同，屬時點規則差異，不算正式一致性比較
+        check(f"{cid} 重播時點差異：正式端把未來列計入、模組排除（兩者必須不同）", fv != mv and "unknown" != fv, (fv, mv))
+        cons = "不可比較（重播時點差異）"
+        expect = "replay_done"
+    want = {"comparable": "一致", "both_unknown": "一致（皆無法判定）", "incomparable": "不可比較", "na": "不適用",
+            "replay_done": "不可比較（重播時點差異）"}[expect]
     check(f"{cid} 與正式端判定關係＝{want}", cons == want, (fv, mv, cons))
     mine = [r for r in rows if isinstance(r, dict) and r.get("symbol") == sym] if isinstance(rows, list) else []
     ents = [r.get("entry_date") or r.get("signal_date") for r in mine]
     ents_s = [e for e in ents if isinstance(e, str)]
     prior = ents_s if td_prior == "auto" else td_prior
-    if isinstance(asof, str) and prior is not None:
+    if td_prior == "NA":
+        t20 = "不可比較（紀錄日期無法解讀）"
+    elif is_iso(asof) and prior is not None:
         t20 = td20([p for p in prior if p < asof], asof)
     else:
         t20 = "不可比較（無日期字串）"
-    gaps = [(D(asof) - D(e[:10])).days for e in ents_s if isinstance(asof, str) and e[:10] <= asof]
+    gaps = [(D(asof) - D(e[:10])).days for e in ents_s if is_iso(asof) and is_iso(e) and e[:10] <= asof]
     t20_zh = t20
     reason = []
     if note:
@@ -280,7 +294,7 @@ run_case("HIST-EDGE", [R("2330", "2026-03-06", "closed"), R("2330", "2026-03-05"
          note="多筆歷史：第32日（3/6）仍擋、第33日（3/5）已解除")
 
 # ================================================================ 6. 判定當時可見：未來紀錄、生命週期
-run_case("FUTURE-ROW", [R("2330", "2026-04-13", "holding")], "2330", "2026-04-08", expect="incomparable", td_prior=[],
+run_case("FUTURE-ROW", [R("2330", "2026-04-13", "holding")], "2330", "2026-04-08", expect="replay", td_prior=[],
          note="輸入含判定日之後的列：正式查詢無上界，未設計用於重播；新模組排除未來列（以時點規則為準）",
          formal="auto")
 res_f = cf.evaluate_cooldown([R("2330", "2026-04-13")], "2026-04-08", TT)
@@ -356,26 +370,26 @@ IDS.add("INV-NONE")
 rec_n, code_n = formal_verdict([], D("2026-04-08"), TT, force=None, use_force=True)
 check("INV-NONE：正式端 data=None 同為 unknown（COOLDOWN_DATA_INVALID）", rec_n == "unknown" and code_n == "COOLDOWN_DATA_INVALID", (rec_n, code_n))
 run_case("INV-DATE-NULL", [R("2330", None)], "2330", "2026-04-08", expect="incomparable",
-         note="entry_date 缺值：正式端（FakeSB 假設 NULL 被濾掉）放行，但缺必要日期不得假設放行", td_prior=[])
-run_case("INV-DATE-INT", [R("2330", 20260401)], "2330", "2026-04-08", expect="both_unknown", note="entry_date 錯誤型別（整數）", td_prior=[])
+         note="entry_date 缺值：正式端（FakeSB 假設 NULL 被濾掉）放行，但缺必要日期不得假設放行", td_prior="NA")
+run_case("INV-DATE-INT", [R("2330", 20260401)], "2330", "2026-04-08", expect="both_unknown", note="entry_date 錯誤型別（整數）", td_prior="NA")
 run_case("INV-DATE-BADSTR", [R("2330", "abc")], "2330", "2026-04-08", expect="incomparable",
-         note="entry_date 非日期字串：FakeSB 以字串比較而擋，真實資料庫行為未驗證", td_prior=[])
+         note="entry_date 非日期字串：FakeSB 以字串比較而擋，真實資料庫行為未驗證", td_prior="NA")
 run_case("INV-DATE-NOPAD", [R("2330", "2026-3-6")], "2330", "2026-04-08", expect="incomparable",
-         note="entry_date 格式非 YYYY-MM-DD", td_prior=[])
+         note="entry_date 格式非 YYYY-MM-DD", td_prior="NA")
 run_case("INV-DATE-OBJ", [R("2330", D("2026-03-20"))], "2330", "2026-04-08", expect="incomparable",
-         note="entry_date 為 date 物件：FakeSB 視為資料庫拒絕（模擬），模組可解讀", td_prior=[])
+         note="entry_date 為 date 物件：FakeSB 視為資料庫拒絕（模擬），模組可解讀", td_prior="NA")
 run_case("INV-DATE-TIME", [R("2330", "2026-03-20T09:30:00")], "2330", "2026-04-08", note="entry_date 含時間字串", td_prior=["2026-03-20"])
 run_case("INV-STATUS-NONE", [R("2330", "2026-03-20", None)], "2330", "2026-04-08", expect="incomparable",
-         note="缺交易狀態：正式查詢不看狀態而擋，但模組不假設已成交，標不可比較", td_prior=[])
-run_case("INV-STATUS-UNKNOWN", [R("2330", "2026-03-20", "weird")], "2330", "2026-04-08", expect="incomparable", note="未知狀態值", td_prior=[])
+         note="缺交易狀態：正式查詢不看狀態而擋，但模組不假設已成交，標不可比較", td_prior="NA")
+run_case("INV-STATUS-UNKNOWN", [R("2330", "2026-03-20", "weird")], "2330", "2026-04-08", expect="incomparable", note="未知狀態值", td_prior="NA")
 run_case("INV-TYPE-MISSING", [R("2330", "2026-03-20", typ=None)], "2330", "2026-04-08", expect="incomparable",
-         note="紀錄缺 trade_type：無法判斷是否同型別", td_prior=[])
-run_case("INV-NOT-DICT", [5], "2330", "2026-04-08", expect="both_unknown", note="紀錄不是 dict", td_prior=[])
-run_case("INV-SYMBOL-EMPTY", [R("", "2026-03-20")], "2330", "2026-04-08", expect="both_unknown", note="symbol 為空", td_prior=[])
-run_case("INV-ASOF-NONE", [R("2330", "2026-03-20")], "2330", None, expect="both_unknown", note="as_of 缺值", td_prior=[])
-run_case("INV-ASOF-BADSTR", [R("2330", "2026-03-20")], "2330", "2026/04/08", expect="both_unknown", note="as_of 格式錯誤", td_prior=[])
-run_case("INV-ASOF-INT", [R("2330", "2026-03-20")], "2330", 20260408, expect="both_unknown", note="as_of 為整數", td_prior=[])
-run_case("INV-TT-NONE", [R("2330", "2026-03-20")], "2330", "2026-04-08", typ=None, expect="na", formal="na", note="trade_type 缺值（模組不可比較；正式端不適用）", td_prior=[])
+         note="紀錄缺 trade_type：無法判斷是否同型別", td_prior="NA")
+run_case("INV-NOT-DICT", [5], "2330", "2026-04-08", expect="both_unknown", note="紀錄不是 dict", td_prior="NA")
+run_case("INV-SYMBOL-EMPTY", [R("", "2026-03-20")], "2330", "2026-04-08", expect="both_unknown", note="symbol 為空", td_prior="NA")
+run_case("INV-ASOF-NONE", [R("2330", "2026-03-20")], "2330", None, expect="both_unknown", note="as_of 缺值", td_prior="NA")
+run_case("INV-ASOF-BADSTR", [R("2330", "2026-03-20")], "2330", "2026/04/08", expect="both_unknown", note="as_of 格式錯誤", td_prior="NA")
+run_case("INV-ASOF-INT", [R("2330", "2026-03-20")], "2330", 20260408, expect="both_unknown", note="as_of 為整數", td_prior="NA")
+run_case("INV-TT-NONE", [R("2330", "2026-03-20")], "2330", "2026-04-08", typ=None, expect="na", formal="na", note="trade_type 缺值（模組不可比較；正式端不適用）", td_prior="NA")
 check("INV-TT-NONE：模組判定不可比較", cf.check_symbol([R("2330", "2026-03-20")], "2330", "2026-04-08", None) == "incomparable")
 check("INV-SYMBOL-QUERY：查詢 symbol 非字串→不可比較", cf.check_symbol([], None, "2026-04-08", TT) == "incomparable")
 # 部分紀錄壞掉：不影響其他股票，也不放行壞掉那一檔
@@ -443,7 +457,7 @@ check("模組原始碼不含 requests／socket／supabase／urllib", not any(k i
 cols = ["Case ID", "股票代號", "交易類型", "策略", "訊號日期", "交易紀錄日期", "交易狀態", "日曆日間距", "既有20交易日判定",
         "正式端判定", "新增模組判定", "是否一致", "差異原因"]
 check("Case ID 唯一", len({r["Case ID"] for r in TABLE}) == len(TABLE))
-check("對照表沒有任何『不一致』", all(r["是否一致"] != "不一致" for r in TABLE), [r["Case ID"] for r in TABLE if r["是否一致"] == "不一致"])
+check("對照表沒有任何『不一致』", all(not r["是否一致"].startswith("不一致") for r in TABLE), [r["Case ID"] for r in TABLE if r["是否一致"] == "不一致"])
 out_dir = os.environ.get("WR_COOLDOWN_TABLE_DIR")
 if out_dir:
     os.makedirs(out_dir, exist_ok=True)
@@ -452,7 +466,7 @@ if out_dir:
         w = csv.DictWriter(fh, fieldnames=cols)
         w.writeheader()
         for r in TABLE:
-            w.writerow({c: r[c] for c in cols})
+            w.writerow({c: str(r[c]) for c in cols})
 
     def render(rows):
         L = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
