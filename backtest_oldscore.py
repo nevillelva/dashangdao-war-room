@@ -30,6 +30,7 @@ import pandas as pd
 
 import backtest_rules as br
 import backtest_revenue as brv
+import backtest_cooldown_gate as _cg
 import regime as rg
 
 COST = br.COST_ROUND_TRIP            # 0.585%
@@ -505,7 +506,7 @@ def antichase_mask(P):
     return (P["gain"] <= 4.0) & (P["dist20"] <= 0.10) & (~P["overheated"]) & (P["run5"] <= 0.12)
 
 
-def run_backtest(prices, chips, revs, eval_years=5, reps=400):
+def run_backtest(prices, chips, revs, eval_years=5, reps=400, cooldown_mode=None):
     t0 = time.time()
     last = max(df.index[-1] for df in prices.values())
     eval_start = last - pd.DateOffset(years=eval_years)
@@ -570,6 +571,24 @@ def run_backtest(prices, chips, revs, eval_years=5, reps=400):
         if gcol is None:
             continue
         sets[f"S6 走前校準前10＋防追高＋閘門[{gname}]"] = select(PT, "score_wf", TOPK, min_score=0.01, mask=ac & PT[gcol])
+    # B-2：冷卻閘門（預設關閉；開啟時各組合各自套用，被擋的事件不占冷卻；口徑＝main：選股日次一交易日收盤進場）
+    _cd = _cg.normalize_mode(cooldown_mode)
+    if _cd:
+        _agg = {"mode": _cd, "entry_basis": "main:次日收盤", "blocked_by_set": {}, "incomparable_by_set": {}}
+        for nm in list(sets):
+            idx = sets[nm]
+            evs = []
+            for j in idx:
+                s_, d_ = PT.at[j, "sym"], PT.at[j, "date"]
+                a_ = A.d.get(s_)
+                i_ = None if a_ is None else a_["pos"].get(d_)
+                ent = a_["idx"][i_ + 1] if (i_ is not None and i_ + 1 < len(a_["idx"])) else None
+                evs.append({"sym": s_, "signal_date": d_, "entry_date": ent, "pos": i_})
+            ok, st = _cg.gate_signal_events(evs, _cd)
+            sets[nm] = pd.Index([j for j, a in zip(idx, ok) if a])
+            _agg["blocked_by_set"][nm] = st["blocked"]; _agg["incomparable_by_set"][nm] = st["incomparable"]
+        old_idx = sets["S0 舊規則(評分>=6，每日前10)"]
+        rep["cooldown"] = _agg
     rep["sets"] = {}
     for nm, idx in sets.items():
         x = PT.loc[idx]
@@ -701,6 +720,8 @@ def main():
     ap.add_argument("--synthetic", action="store_true")
     ap.add_argument("--no-upload", action="store_true")
     ap.add_argument("--json-out", default="")
+    ap.add_argument("--cooldown-mode", choices=["off", "td20", "formal"], default="off",
+                    help="B-2 冷卻閘門（預設 off＝與接入前輸出相同；td20＝20 交易日；formal＝正式口徑）")
     args = ap.parse_args()
     t0 = time.time()
     diag = {}
@@ -729,7 +750,7 @@ def main():
             return
         eval_years = 5
     try:
-        rep = run_backtest(prices, chips, revs, eval_years=eval_years, reps=int(os.environ.get("BT_BOOT") or 400))
+        rep = run_backtest(prices, chips, revs, eval_years=eval_years, reps=int(os.environ.get("BT_BOOT") or 400), cooldown_mode=args.cooldown_mode)
     except Exception as e:  # noqa: BLE001  公開日誌看不到細節 → 把完整錯誤寫進私有表
         import traceback
         print(f"回測失敗：{type(e).__name__}（細節存私有表）")

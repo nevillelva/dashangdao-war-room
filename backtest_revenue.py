@@ -29,6 +29,7 @@ import numpy as np
 import pandas as pd
 
 import backtest_rules as br
+import backtest_cooldown_gate as _cg
 
 TP_GRID = (0.05, 0.08, 0.12, 0.20)
 SL_GRID = (0.08, 0.10, 0.15)
@@ -170,9 +171,10 @@ def evaluate_family(mask, dates, R, split, exit_key):
     return out
 
 
-def run_backtest(prices, revenue, null_reps=200, seed=7):
+def run_backtest(prices, revenue, null_reps=200, seed=7, cooldown_mode=None):
     """prices：{sym: OHLCV df}；revenue：{sym: [(year, month, revenue)]}。回傳 report dict（不含時間戳）。"""
     recs = []     # 每列＝一次公告事件：sym, date, features, 各出場報酬
+    ent_dates, ent_pos = [], []   # 冷卻閘門用：進場日（訊號日次一交易日）與訊號日序號；cooldown_mode 關閉時不使用
     per_exit = {k: [] for k in EXITS}
     for sym, df in prices.items():
         rows = revenue.get(sym)
@@ -191,6 +193,7 @@ def run_backtest(prices, revenue, null_reps=200, seed=7):
         sim = simulate_exits(df, [p for _, p in keep])
         for (f, p) in keep:
             recs.append({"sym": sym, "date": idx[p], **f})
+            ent_dates.append(idx[p + 1]); ent_pos.append(p)
         for k in EXITS:
             per_exit[k].append(sim[k])
     if not recs:
@@ -207,6 +210,21 @@ def run_backtest(prices, revenue, null_reps=200, seed=7):
     masks = {}
     for fam, fn in FAMILIES.items():
         masks[fam] = np.array([bool(fn(r)) for r in rows_feat])
+    # B-2：冷卻閘門（預設關閉；開啟只會把被冷卻擋下的事件自各家族訊號移除，基準與出場模擬不變）
+    _cd = _cg.normalize_mode(cooldown_mode)
+    if _cd:
+        _agg = {"mode": _cd, "blocked": 0, "incomparable": 0, "blocked_by_family": {}, "incomparable_by_family": {},
+                "entry_basis": "訊號日次一交易日開盤（營收動能口徑）", "scope": "各家族訊號各自套用；同股不分家族不共用"}
+        for fam, mask in masks.items():
+            ix = np.where(mask)[0]
+            evs = [{"sym": rows_feat[i]["sym"], "signal_date": rows_feat[i]["date"], "entry_date": ent_dates[i], "pos": ent_pos[i]} for i in ix]
+            ok, st = _cg.gate_signal_events(evs, _cd)
+            for i, a in zip(ix, ok):
+                if not a:
+                    mask[i] = False
+            _agg["blocked_by_family"][fam] = st["blocked"]; _agg["incomparable_by_family"][fam] = st["incomparable"]
+            _agg["blocked"] += st["blocked"]; _agg["incomparable"] += st["incomparable"]
+        report["cooldown"] = _agg
     rng = np.random.default_rng(seed)
     # 盤勢分層（實盤出場）：同一批事件依『訊號日的盤勢旗標』切開，訊號 vs 同旗標下的非訊號
     try:
@@ -384,6 +402,8 @@ def main():
     ap.add_argument("--synthetic", action="store_true")
     ap.add_argument("--no-upload", action="store_true")
     ap.add_argument("--json-out", default="")
+    ap.add_argument("--cooldown-mode", choices=["off", "td20", "formal"], default="off",
+                    help="B-2 冷卻閘門（預設 off＝與接入前輸出相同；td20＝20 交易日；formal＝正式口徑）")
     args = ap.parse_args()
     t0 = time.time()
     fetch_diag = {}
@@ -396,7 +416,7 @@ def main():
         rev, _new = cached_fetch("revenue_rows", list(prices), lambda m: fetch_revenue(m, _tok, diag=fetch_diag),
                                  os.environ.get("BT_CACHE", ""))
         print(f"[營收] 快取命中 {len(rev) - _new} 檔、新抓 {_new} 檔")
-    report = run_backtest(prices, rev, null_reps=int(os.environ.get("BT_NULL_REPS") or 200))
+    report = run_backtest(prices, rev, null_reps=int(os.environ.get("BT_NULL_REPS") or 200), cooldown_mode=args.cooldown_mode)
     report["fetch_diag"] = fetch_diag
     report["ts"] = dt.datetime.now(dt.timezone.utc).isoformat()
     report["elapsed_s"] = round(time.time() - t0)
