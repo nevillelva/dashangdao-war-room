@@ -1,0 +1,50 @@
+name: 手動-P1-1 歷史日K資料下載（驗證後存私有 Storage）
+
+# 手動觸發、唯讀：不寫正式資料表、不推分支、不上傳 artifact。資料只存 Supabase Storage 私有 bucket（預設 bt-history）。
+# 公開 repo 的日誌只印數量（檔數／筆數／隔離數），不印代號與價格。
+on:
+  workflow_dispatch:
+    inputs:
+      start:
+        description: '起日（含）'
+        required: false
+        default: '2020-12-01'
+        type: string
+      end:
+        description: '迄日（不含）'
+        required: false
+        default: '2026-12-01'
+        type: string
+      limit:
+        description: '只抓前 N 檔（試跑用；0＝全部）'
+        required: false
+        default: '0'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install "supabase~=2.34.1" "pandas~=2.3.3" "numpy~=2.4.6" "yfinance~=1.8.0" "requests~=2.34.2" "pyarrow>=15"
+      - name: 下載並驗證（不合格列隔離並計數）
+        env:
+          START: ${{ github.event.inputs.start }}
+          END: ${{ github.event.inputs.end }}
+          LIMIT: ${{ github.event.inputs.limit }}
+        run: python bt_history_download.py --out hist_out --start "$START" --end "$END" --limit "$LIMIT"
+      - name: 存到 Supabase Storage 私有 bucket（bt-history）
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          SUPABASE_STORAGE_KEY: ${{ secrets.SUPABASE_STORAGE_KEY }}
+          BT_CACHE_BUCKET: bt-history
+        run: python bt_cache_store.py push hist_out
