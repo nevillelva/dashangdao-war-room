@@ -720,6 +720,8 @@ def main():
     ap.add_argument("--synthetic", action="store_true")
     ap.add_argument("--no-upload", action="store_true")
     ap.add_argument("--json-out", default="")
+    ap.add_argument("--cooldown-mode", choices=["off", "td20", "formal"], default="off",
+                    help="B-2 冷卻閘門（預設 off＝與接入前輸出相同；td20＝20 交易日；formal＝正式口徑）")
     args = ap.parse_args()
     t0 = time.time()
     diag = {}
@@ -748,7 +750,7 @@ def main():
             return
         eval_years = 5
     try:
-        rep = run_backtest(prices, chips, revs, eval_years=eval_years, reps=int(os.environ.get("BT_BOOT") or 400))
+        rep = run_backtest(prices, chips, revs, eval_years=eval_years, reps=int(os.environ.get("BT_BOOT") or 400), cooldown_mode=args.cooldown_mode)
     except Exception as e:  # noqa: BLE001  公開日誌看不到細節 → 把完整錯誤寫進私有表
         import traceback
         print(f"回測失敗：{type(e).__name__}（細節存私有表）")

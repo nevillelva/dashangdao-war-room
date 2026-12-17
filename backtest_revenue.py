@@ -402,6 +402,8 @@ def main():
     ap.add_argument("--synthetic", action="store_true")
     ap.add_argument("--no-upload", action="store_true")
     ap.add_argument("--json-out", default="")
+    ap.add_argument("--cooldown-mode", choices=["off", "td20", "formal"], default="off",
+                    help="B-2 冷卻閘門（預設 off＝與接入前輸出相同；td20＝20 交易日；formal＝正式口徑）")
     args = ap.parse_args()
     t0 = time.time()
     fetch_diag = {}
@@ -414,7 +416,7 @@ def main():
         rev, _new = cached_fetch("revenue_rows", list(prices), lambda m: fetch_revenue(m, _tok, diag=fetch_diag),
                                  os.environ.get("BT_CACHE", ""))
         print(f"[營收] 快取命中 {len(rev) - _new} 檔、新抓 {_new} 檔")
-    report = run_backtest(prices, rev, null_reps=int(os.environ.get("BT_NULL_REPS") or 200))
+    report = run_backtest(prices, rev, null_reps=int(os.environ.get("BT_NULL_REPS") or 200), cooldown_mode=args.cooldown_mode)
     report["fetch_diag"] = fetch_diag
     report["ts"] = dt.datetime.now(dt.timezone.utc).isoformat()
     report["elapsed_s"] = round(time.time() - t0)
