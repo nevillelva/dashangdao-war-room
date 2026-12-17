@@ -23,7 +23,7 @@ check("ghost/mean", abs(r["scenarios"]["-0.5"]["mean"] - want) < 1e-12, str(r["s
 # 窗外（>60 日）與已下市（delist ≤ 訊號日）不計
 r = ss.survivorship_sensitivity(T, U, {"z": D(2026,6,1), "y": D(2026,1,5)})
 check("window/outside", r["ghost_weight_total"] == 0)
-check("window/boundary-60", ss.survivorship_sensitivity(T, U, {"z": D(2026,3,6)})["ghost_weight_total"] > 0)   # 1/5+60=3/6
+check("window/boundary-60", ss.survivorship_sensitivity([T[0]], U, {"z": D(2026,3,6)})["ghost_weight_total"] > 0)   # 1/5+60=3/6
 check("window/boundary-61", ss.survivorship_sensitivity([T[0]], U, {"z": D(2026,3,7)})["ghost_weight_total"] == 0)
 # 已有價格資料的下市股不當缺漏
 r = ss.survivorship_sensitivity(T, U, dl, missing_symbols=set())
