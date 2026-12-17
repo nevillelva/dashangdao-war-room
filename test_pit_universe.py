@@ -76,6 +76,69 @@ check("tie/by-symbol", pu.build_universe(tie, {}, {}, top_n=2)[0][days[30]] == [
 c = pu.compare_universes(["1101", "1102", "1103"], ["1102", "1103", "1104"])
 check("compare", c["only_a"] == ["1101"] and c["only_b"] == ["1104"] and abs(c["jaccard"] - 0.5) < 1e-9)
 check("compare/empty", pu.compare_universes([], [])["jaccard"] is None)
+N_ORIG = N[0]; F_ORIG = len(FAILS)
+
+# ===== R25：PR #26 兩項 Medium（訊號日當日無行情；代號型別失配）=====
+def run(*a, **k):
+    try: return ("ok", pu.build_universe(*a, **k))
+    except Exception as e: return ("exc", e)
+def is_verr(r): return r[0] == "exc" and isinstance(r[1], ValueError)
+full = pu.build_universe(base, {}, {}, top_n=3)
+# M1-a 排名第一的 1101 只缺訊號日 d30 當天行情，d31 起恢復
+miss = base[~((base.symbol == "1101") & (base.date == days[30]))]
+r = run(miss, {}, {}, top_n=3)
+check("r25/m1-signal-day-missing-out", r[0] == "ok" and "1101" not in r[1][0][days[30]], str(r[1])[:120])
+check("r25/m1-day-before-in", r[0] == "ok" and r[1][0][days[29]] == full[0][days[29]])
+check("r25/m1-recover-after-window", r[0] == "ok" and "1101" in r[1][0][days[51]])
+check("r25/m1-missing-count", r[0] == "ok" and r[1][1].get("missing_signal_day_symbol_days") == 1, str(r[1][1] if r[0] == "ok" else r[1])[:160])
+# M1-b 最後資料日 d44、未提供下市表：d45 不入選，d0–d44 與完整資料相同（不提前排除）
+gone = base[~((base.symbol == "1101") & (base.date >= days[45]))]
+r = run(gone, {}, {}, top_n=3)
+check("r25/m1-last-day-next-out", r[0] == "ok" and "1101" not in r[1][0][days[45]], str(r[1])[:120])
+check("r25/m1-no-early-exclusion", r[0] == "ok" and all(r[1][0][d] == full[0][d] for d in days[:45]))
+check("r25/m1-last-day-count", r[0] == "ok" and r[1][1].get("missing_signal_day_symbol_days") == 1)
+# M1-c 已知下市日 d45（下市後無資料）：d44 在、d45 起不在；下市後不計入缺行情
+r = run(gone, {}, {"1101": days[45].date()}, top_n=3)
+check("r25/m1-known-delist", r[0] == "ok" and "1101" in r[1][0][days[44]] and "1101" not in r[1][0][days[45]])
+check("r25/m1-known-delist-count0", r[0] == "ok" and r[1][1].get("missing_signal_day_symbol_days") == 0)
+# M1-d 正常連續行情：結果不變、計數 0
+r = run(base, {}, {}, top_n=3)
+check("r25/m1-normal-same", r[0] == "ok" and r[1][0] == full[0])
+check("r25/m1-normal-count0", r[0] == "ok" and r[1][1].get("missing_signal_day_symbol_days") == 0)
+# M1-e 未來資料竄改／截斷：含缺行情面板仍無 look-ahead
+ref_g = run(gone, {}, {}, top_n=3)
+for k in (30, 44, 45):
+    t = gone.copy(); m = t["date"] >= days[k]
+    t.loc[m & (t.symbol == "1105"), "volume"] = 1e9
+    rt = run(t, {}, {}, top_n=3); rc = run(gone[gone.date <= days[k]], {}, {}, top_n=3)
+    check(f"r25/m1-tamper-{k}", rt[0] == "ok" and ref_g[0] == "ok" and all(rt[1][0][d] == ref_g[1][0][d] for d in days[: k + 1]))
+    check(f"r25/m1-truncate-{k}", rc[0] == "ok" and ref_g[0] == "ok" and all(rc[1][0][d] == ref_g[1][0][d] for d in days[: k + 1]))
+# M2-a panel symbol 不合法型別或空白 → ValueError（不得自動轉字串）
+for nm, v in (("empty", ""), ("blank", "   "), ("int", 1101), ("float", 1101.0), ("bool", True),
+              ("bytes", b"1101"), ("none", None), ("nan", float("nan"))):
+    t = base.copy(); t["symbol"] = t["symbol"].astype(object); t.loc[0, "symbol"] = v
+    check(f"r25/m2-panel-symbol-{nm}", is_verr(run(t, {}, {}, top_n=3)))
+for nm, cast in (("int", int), ("float", float)):
+    check(f"r25/m2-panel-column-{nm}", is_verr(run(base.assign(symbol=base.symbol.map(cast)), {}, {}, top_n=3)))
+# M2-b listing/delisting key 型別不符或未匹配 → ValueError（不得靜默略過）
+etf = panel({"0050": (5000, 0, 59), "0056": (4000, 0, 59), "1101": (900, 0, 59)})
+check("r25/m2-delist-key-int50", is_verr(run(etf, {}, {50: days[45].date()}, top_n=3)))
+check("r25/m2-listing-key-int50", is_verr(run(etf, {50: days[0].date()}, {}, top_n=3)))
+for nm, k in (("empty", ""), ("blank", " "), ("int", 1101), ("float", 1101.0), ("bool", True), ("bytes", b"1101")):
+    check(f"r25/m2-listing-key-{nm}", is_verr(run(etf, {k: days[0].date()}, {}, top_n=3)))
+    check(f"r25/m2-delist-key-{nm}", is_verr(run(etf, {}, {k: days[45].date()}, top_n=3)))
+check("r25/m2-listing-key-unmatched", is_verr(run(etf, {"9999": days[0].date()}, {}, top_n=3)))
+check("r25/m2-delist-key-unmatched", is_verr(run(etf, {}, {"0051": days[45].date()}, top_n=3)))
+# M2-c 前導零保留；正規字串代號（含 pandas string dtype）不受影響
+r = run(etf, {"0050": days[0].date(), "0056": days[0].date()}, {"0056": days[45].date()}, top_n=3)
+check("r25/m2-leading-zero", r[0] == "ok" and r[1][0][days[30]] == ["0050", "0056", "1101"]
+      and all(type(x) is str for x in r[1][0][days[30]]), str(r[1])[:120])
+check("r25/m2-leading-zero-delist", r[0] == "ok" and r[1][0][days[45]] == ["0050", "1101"] and r[1][1]["listing_inferred"] == ["1101"])
+r = run(etf.assign(symbol=etf.symbol.astype("string")), {}, {"0056": days[45].date()}, top_n=3)
+r0 = run(etf, {}, {"0056": days[45].date()}, top_n=3)
+check("r25/m2-string-dtype-same", r[0] == "ok" and r0[0] == "ok" and r[1] == r0[1])
+check("r25/m2-dup-after-validate", is_verr(run(pd.concat([etf, etf.iloc[:1]]), {}, {}, top_n=3)))
+print(f"原有斷言 {N_ORIG}（失敗 {F_ORIG}）；R25 新增斷言 {N[0] - N_ORIG}（失敗 {len(FAILS) - F_ORIG}）")
 print(f"斷言 {N[0]}；失敗 {len(FAILS)}")
 for f in FAILS: print("FAIL", f)
 sys.exit(1 if FAILS else 0)
