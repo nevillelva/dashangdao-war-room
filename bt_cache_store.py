@@ -228,8 +228,10 @@ def pull(root: str, store) -> dict:
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    strict = "--strict" in argv          # opt-in：失敗時非零退出（預設 legacy 語意不變：備份失敗不中斷回測）
+    argv = [x for x in argv if x != "--strict"]
     if len(argv) < 1 or argv[0] not in ("pull", "push"):
-        print("用法：bt_cache_store.py pull|push [目錄]")
+        print("用法：bt_cache_store.py pull|push [目錄] [--strict]")
         return 2
     root = argv[1] if len(argv) > 1 else (os.environ.get("BT_CACHE_DIR") or "btcache")
     t0 = time.time()
@@ -237,8 +239,14 @@ def main(argv=None) -> int:
         store = storage_from_env()
         res = pull(root, store) if argv[0] == "pull" else push(root, store)
         print(f"[回測快取備份] {argv[0]} {root}：{res}（{round(time.time() - t0)} 秒）")
-    except Exception as e:  # noqa: BLE001 — 備份失敗不得中斷回測
+        if strict and argv[0] == "push" and res.get("status") != "ok":
+            print(f"[回測快取備份] strict：push 狀態={res.get('status')}，視為失敗")
+            return 1
+    except Exception as e:  # noqa: BLE001 — legacy：備份失敗不得中斷回測；strict：失敗非零
         detail = str(e) if isinstance(e, StoreError) else type(e).__name__   # StoreError 訊息已確認不含金鑰
+        if strict:
+            print(f"[回測快取備份] {argv[0]} 失敗（strict）：{detail}")
+            return 1
         print(f"[回測快取備份] {argv[0]} 未完成：{detail}（不影響回測，actions/cache 仍為後備）")
     return 0
 

@@ -47,4 +47,4 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           SUPABASE_STORAGE_KEY: ${{ secrets.SUPABASE_STORAGE_KEY }}
           BT_CACHE_BUCKET: bt-history
-        run: python bt_cache_store.py push hist_out
+        run: python bt_cache_store.py push hist_out --strict

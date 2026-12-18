@@ -15,6 +15,7 @@ import os
 import re
 import sys
 
+import numpy as np
 import pandas as pd
 
 BAR_COLS = ("date", "open", "high", "low", "close", "adj_close", "volume")
@@ -71,14 +72,17 @@ def parse_twse_delisting(rows):
 
 
 def parse_twse_listing(rows):
-    out, rejected = {}, 0
+    """證交所上市公司清單 → ({代號: 上市日}, 報告)。壞列計入 rejected；同代號上市日互相矛盾者整檔不使用並列入 conflicts（語意比照下市清單，不採 first／last-wins）。"""
+    seen, rejected = {}, 0
     for r in _rows(rows):
         code, d = (r.get("公司代號"), parse_ymd8(r.get("上市日期"))) if isinstance(r, dict) else (None, None)
         if not valid_symbol(code) or d is None:
             rejected += 1
             continue
-        out[code] = d
-    return out, {"rejected": rejected}
+        seen.setdefault(code, set()).add(d)
+    conflicts = sorted(c for c, ds in seen.items() if len(ds) > 1)
+    out = {c: next(iter(ds)) for c, ds in seen.items() if len(ds) == 1}
+    return out, {"rejected": rejected, "conflicts": conflicts}
 
 
 def validate_bars(df, eps=1e-9):
@@ -111,7 +115,11 @@ def validate_bars(df, eps=1e-9):
     if nan_px.any():
         bump("NAN_PRICE", int(nan_px.sum()))
         d = d[~nan_px]
-    badv = d["volume"].isna() | (d["volume"] < 0)
+    inf_px = ~np.isfinite(d[px].to_numpy(dtype="float64")).all(axis=1)   # ±Inf（NaN 已在上一步處理）
+    if inf_px.any():
+        bump("NONFINITE_PRICE", int(inf_px.sum()))
+        d = d[~inf_px]
+    badv = d["volume"].isna() | ~np.isfinite(d["volume"].to_numpy(dtype="float64")) | (d["volume"] < 0)
     if badv.any():
         bump("VOLUME_INVALID", int(badv.sum()))
         d = d[~badv]
@@ -178,11 +186,20 @@ def main(argv=None):
     gaps = ["TPEX_LISTING_DATES_SOURCE_UNRESOLVED", "TPEX_DELISTING_SOURCE_UNRESOLVED"]
     listing, lrep = parse_twse_listing(_get_json("https://openapi.twse.com.tw/v1/opendata/t187ap03_L"))
     delisting, drep = parse_twse_delisting(_get_json("https://openapi.twse.com.tw/v1/company/suspendListingCsvAndHtml"))
+    if lrep["conflicts"]:
+        gaps.append("TWSE_LISTING_CONFLICTS=%d" % len(lrep["conflicts"]))
     if drep["conflicts"]:
         gaps.append("TWSE_DELISTING_CONFLICTS=%d" % len(drep["conflicts"]))
-    syms = sorted(listing)
+    # 下載母體＝有效上市代號 ∪ 有效下市代號（∪ 明確 symbols-file）：只在下市清單的代號也要嘗試下載，避免存活偏差
+    syms = set(listing) | set(delisting)
+    extra = set()
     if a.symbols_file:
-        syms = sorted({x.strip() for x in open(a.symbols_file, encoding="utf-8").read().replace(",", "\n").split() if valid_symbol(x.strip())} | set(syms))
+        extra = {x.strip() for x in open(a.symbols_file, encoding="utf-8").read().replace(",", "\n").split() if valid_symbol(x.strip())}
+        syms |= extra
+    syms = sorted(syms)
+    if not listing and not extra:
+        gaps.append("LISTING_EMPTY_NO_SYMBOLS_FILE")   # 上市清單來源漂移／空包：不得只用下市清單當完整母體
+        syms = []
     if a.limit > 0:
         syms = syms[:a.limit]
     frames, quar = {}, {}
@@ -195,13 +212,22 @@ def main(argv=None):
             gaps.append("NO_DATA")
             continue
         clean, q = validate_bars(raw)
+        if len(clean) == 0:
+            gaps.append("NO_VALID_ROWS")
         frames[s], quar[s] = clean, q
         clean.to_parquet(os.path.join(a.out, "prices", f"{s}.parquet"), index=False)
+    has_valid = any(len(f) > 0 for f in frames.values())
+    if not has_valid:
+        gaps.append("NO_VALID_FRAMES")
     m = build_manifest(frames, quar, _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"), gaps)
     json.dump(m, open(os.path.join(a.out, "manifest.json"), "w", encoding="utf-8"), ensure_ascii=False, sort_keys=True)
     json.dump({k: str(v) for k, v in listing.items()}, open(os.path.join(a.out, "listing.json"), "w"), sort_keys=True)
     json.dump({k: str(v) for k, v in delisting.items()}, open(os.path.join(a.out, "delisting.json"), "w"), sort_keys=True)
     print(public_log_line(m))
+    if not has_valid:
+        gaps_summary = sorted({g.split("=")[0] for g in gaps})
+        print("[歷史資料] 失敗：沒有任何非空有效資料（缺漏類別=%s）；不得上傳" % ",".join(gaps_summary))
+        return 1
     return 0
 
 
