@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import tarfile
 import tempfile
@@ -33,7 +34,9 @@ from datetime import datetime, timezone
 BUCKET_DEFAULT = "bt-cache"
 PART_BYTES = 45 * 1024 * 1024          # 免費方案單檔上限 50MB，留緩衝
 MANIFEST_NAME = "manifest.json"
-MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2                    # v2：分片寫入不可變 generation 路徑，manifest 最後才更新
+LEGACY_MANIFEST_VERSION = 1             # v1：固定分片路徑（既有備份仍可 pull）
+_GENERATION_RE = re.compile(r"^[0-9a-f]{64}$")
 SKIP_SUFFIXES = (".tmp",)
 
 
@@ -183,16 +186,20 @@ def push(root: str, store) -> dict:
         digest = _sha256_file(arc)
         size = os.path.getsize(arc)
         parts = 0
+        part_prefix = f"{prefix}/generations/{digest}"   # 不可變 generation：以完整 archive SHA256 命名，不覆寫任何既有備份的分片
         store.ensure_bucket()
         with open(arc, "rb") as f:
             while True:
                 chunk = f.read(PART_BYTES)
                 if not chunk:
                     break
-                store.put(f"{prefix}/part-{parts:03d}.tar.gz", chunk)
+                store.put(f"{part_prefix}/part-{parts:03d}.tar.gz", chunk)
                 parts += 1
+        # 全部分片成功之後，才（最後一步）更新根 manifest；任何一步失敗都不會動到上一份有效備份
         manifest = {
             "version": MANIFEST_VERSION,
+            "generation": digest,
+            "part_prefix": part_prefix,
             "parts": parts,
             "bytes": size,
             "sha256": digest,
@@ -209,13 +216,23 @@ def pull(root: str, store) -> dict:
     if raw is None:
         return {"status": "no_backup"}
     manifest = json.loads(raw.decode("utf-8"))
-    if manifest.get("version") != MANIFEST_VERSION:
+    version = manifest.get("version")
+    if version == LEGACY_MANIFEST_VERSION:
+        part_prefix = prefix                              # v1：固定路徑 <prefix>/part-NNN.tar.gz
+    elif version == MANIFEST_VERSION:
+        gen = manifest.get("generation")
+        if not isinstance(gen, str) or not _GENERATION_RE.match(gen) or gen != manifest.get("sha256"):
+            raise StoreError("manifest generation 不合法，略過")
+        part_prefix = f"{prefix}/generations/{gen}"
+        if manifest.get("part_prefix", part_prefix) != part_prefix:
+            raise StoreError("manifest part_prefix 與 generation 不符，略過")
+    else:
         raise StoreError("manifest 版本不符，略過")
     with tempfile.TemporaryDirectory() as td:
         arc = os.path.join(td, "cache.tar.gz")
         with open(arc, "wb") as f:
             for i in range(int(manifest["parts"])):
-                data = store.get(f"{prefix}/part-{i:03d}.tar.gz")
+                data = store.get(f"{part_prefix}/part-{i:03d}.tar.gz")
                 if data is None:
                     raise StoreError(f"缺少分片 {i}，整包放棄")
                 f.write(data)
@@ -228,8 +245,10 @@ def pull(root: str, store) -> dict:
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    strict = "--strict" in argv          # opt-in：失敗時非零退出（預設 legacy 語意不變：備份失敗不中斷回測）
+    argv = [x for x in argv if x != "--strict"]
     if len(argv) < 1 or argv[0] not in ("pull", "push"):
-        print("用法：bt_cache_store.py pull|push [目錄]")
+        print("用法：bt_cache_store.py pull|push [目錄] [--strict]")
         return 2
     root = argv[1] if len(argv) > 1 else (os.environ.get("BT_CACHE_DIR") or "btcache")
     t0 = time.time()
@@ -237,8 +256,14 @@ def main(argv=None) -> int:
         store = storage_from_env()
         res = pull(root, store) if argv[0] == "pull" else push(root, store)
         print(f"[回測快取備份] {argv[0]} {root}：{res}（{round(time.time() - t0)} 秒）")
-    except Exception as e:  # noqa: BLE001 — 備份失敗不得中斷回測
+        if strict and argv[0] == "push" and res.get("status") != "ok":
+            print(f"[回測快取備份] strict：push 狀態={res.get('status')}，視為失敗")
+            return 1
+    except Exception as e:  # noqa: BLE001 — legacy：備份失敗不得中斷回測；strict：失敗非零
         detail = str(e) if isinstance(e, StoreError) else type(e).__name__   # StoreError 訊息已確認不含金鑰
+        if strict:
+            print(f"[回測快取備份] {argv[0]} 失敗（strict）：{detail}")
+            return 1
         print(f"[回測快取備份] {argv[0]} 未完成：{detail}（不影響回測，actions/cache 仍為後備）")
     return 0
 
