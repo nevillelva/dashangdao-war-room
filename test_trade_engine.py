@@ -119,6 +119,76 @@ for bo in ({"cost_mult": 0}, {"cost_mult": True}, {"slippage": -0.1}, {"slippage
 s = te.summarize([{"net_ret": 0.1, "reason": "take_profit"}, {"net_ret": -0.05, "reason": "stop_loss"}, {"net_ret": -0.05, "reason": "stop_loss"}, {"net_ret": 0.02, "reason": "time_stop"}])
 check("summ/basic", s["n"] == 4 and abs(s["win_pct"] - 50.0) < 1e-9 and abs(s["avg_net_pct"] - 0.5) < 1e-9 and s["max_consecutive_losses"] == 2 and abs(s["profit_factor"] - 1.2) < 1e-9, str(s))
 check("summ/empty", te.summarize([])["n"] == 0 and te.summarize([])["win_pct"] is None)
+# 16【R30】輸入守恆與進場開盤檢查（每筆有效訊號都要有去向；壞開盤只排除自己）
+def run(*a, **k):
+    try: return te.simulate(*a, **k)
+    except Exception as ex: return ex  # noqa: BLE001
+def acct(r): return len(r["trades"]) + r["unfinished"] + r["rejected_signals"] + sum(r["dropped"].values()) if isinstance(r, dict) else -1
+def bframe(start="2026-01-05", n=40, op=100.0):
+    return pd.DataFrame({"Open": op, "High": 101.0, "Low": 99.0, "Close": 100.0}, index=pd.bdate_range(start, periods=n))
+def bsig(sym, d): return {"symbol": sym, "signal_date": pd.Timestamp(d), "rule": "chuan_e_ma60_40"}
+CFGR = {"hold": 2, "k_slots": 10, "max_new_per_day": 10, "breaker_enabled": False, "sector_cap": 0}
+FRI, SAT, MON = "2026-01-09", "2026-01-10", "2026-01-12"
+r = run({"A": bframe(), "B": bframe()}, [bsig("A", FRI), bsig("B", SAT)], CFGR)
+ok = isinstance(r, dict)
+check("r30/weekend-conserve", ok and acct(r) == 2, str(r if not ok else (acct(r), r["dropped"])))
+eb = [t for t in r["trades"] if t["symbol"] == "B"] if ok else []
+check("r30/weekend-next-trading-day", len(eb) == 1 and eb[0]["entry_date"] == MON and eb[0]["signal_date"] == SAT, str(eb))
+ea = [t for t in r["trades"] if t["symbol"] == "A"] if ok else []
+check("r30/friday-unchanged", len(ea) == 1 and ea[0]["entry_date"] == MON, str(ea))
+last = bframe().index[-1]
+r = run({"A": bframe()}, [bsig("A", last + pd.Timedelta(days=3))], CFGR)
+check("r30/after-last-no_next_day", isinstance(r, dict) and r["dropped"]["no_next_day"] == 1 and acct(r) == 1, str(r if not isinstance(r, dict) else r["dropped"]))
+r = run({"A": bframe()}, [bsig("A", last)], CFGR)
+check("r30/on-last-no_next_day", isinstance(r, dict) and r["dropped"]["no_next_day"] == 1 and acct(r) == 1)
+r = run({"A": bframe()}, [bsig("A", "2026-01-01")], CFGR)
+check("r30/before-first-uses-first-day", isinstance(r, dict) and len(r["trades"]) == 1 and r["trades"][0]["entry_date"] == "2026-01-05" and acct(r) == 1, str(r if not isinstance(r, dict) else r["trades"]))
+r = run({}, [bsig("A", FRI), bsig("B", SAT)], CFGR)
+check("r30/empty-prices-no_price", isinstance(r, dict) and r["dropped"]["no_price"] == 2 and acct(r) == 2, str(r if not isinstance(r, dict) else r["dropped"]))
+r = run({"A": bframe().iloc[0:0]}, [bsig("A", FRI)], CFGR)
+check("r30/empty-frame-no_price", isinstance(r, dict) and r["dropped"]["no_price"] == 1 and acct(r) == 1)
+# 非交易日的額外訊號不改變交易日訊號的結果與熔斷狀態
+for bcfg in (CFGR, dict(CFGR, breaker_enabled=True)):
+    base_r = run({"A": bframe()}, [bsig("A", FRI)], bcfg)
+    plus_r = run({"A": bframe()}, [bsig("A", FRI), bsig("X", SAT)], bcfg)
+    check(f"r30/extra-weekend-isolated-breaker{bcfg['breaker_enabled']}", isinstance(plus_r, dict) and plus_r["trades"] == base_r["trades"]
+          and plus_r["breaker_pause_days"] == base_r["breaker_pause_days"] and plus_r["dropped"]["no_price"] == base_r["dropped"]["no_price"] + 1)
+# 進場開盤：NaN／Inf／-Inf／0／負數／非數字 → bad_entry_price，不建交易、不呼叫 evaluate_exit
+def bad_open(v):
+    df = bframe(); df["Open"] = df["Open"].astype(object); df.loc[df.index[5], "Open"] = v
+    return df
+sig_day = bframe().index[4]
+for v in (float("nan"), float("inf"), float("-inf"), 0.0, -5.0, "abc", None):
+    calls_e = [0]; o_e = bts.evaluate_exit
+    def spy(*a, **k): calls_e[0] += 1; return o_e(*a, **k)
+    bts.evaluate_exit = spy
+    try: r = run({"N": bad_open(v)}, [{"symbol": "N", "signal_date": sig_day, "rule": "chuan_e_ma60_40"}], CFGR)
+    finally: bts.evaluate_exit = o_e
+    check(f"r30/bad-open-{v!r}", isinstance(r, dict) and r["trades"] == [] and r["unfinished"] == 0 and r["dropped"].get("bad_entry_price") == 1
+          and acct(r) == 1 and calls_e[0] == 0, str(r if not isinstance(r, dict) else (r["trades"], r["dropped"], calls_e[0])))
+for v in (0.0, float("nan"), "abc"):
+    two = [{"symbol": "Z", "signal_date": sig_day, "rule": "chuan_e_ma60_40"}, {"symbol": "G", "signal_date": sig_day, "rule": "chuan_e_ma60_40"}]
+    r = run({"Z": bad_open(v), "G": bframe()}, two, CFGR)
+    okg = isinstance(r, dict) and [t["symbol"] for t in r["trades"]] == ["G"] and r["dropped"].get("bad_entry_price") == 1 and acct(r) == 2
+    check(f"r30/bad-open-isolated-{v!r}", okg, str(r if not isinstance(r, dict) else (r["trades"], r["dropped"])))
+    sm = te.summarize(r["trades"]) if isinstance(r, dict) else {}
+    check(f"r30/summary-clean-{v!r}", sm.get("n") == 1 and sm.get("avg_net_pct") is not None and np.isfinite(sm["avg_net_pct"]), str(sm))
+# 綜合批次守恆＋64 執行緒一致＋輸入與模組預設值不被修改
+from concurrent.futures import ThreadPoolExecutor
+MIXP = {"A": bframe(), "B": bframe(), "Z": bad_open(0.0), "N": bad_open(float("nan")), "S": bad_open("abc")}
+MIXS = [bsig("A", FRI), bsig("B", SAT), bsig("A", FRI), bsig("Q", FRI), bsig("A", "2025-12-31"), bsig("B", last + pd.Timedelta(days=5)),
+        {"symbol": "Z", "signal_date": sig_day, "rule": "chuan_e_ma60_40"}, {"symbol": "N", "signal_date": sig_day, "rule": "chuan_e_ma60_40"},
+        {"symbol": "S", "signal_date": sig_day, "rule": "chuan_e_ma60_40"}, {"symbol": "", "signal_date": FRI}, {"symbol": "A", "signal_date": "bad"}, "x"]
+MIXC = dict(CFGR, max_new_per_day=3, k_slots=4)
+P0, S0m, C0 = {k: v.copy(deep=True) for k, v in MIXP.items()}, copy.deepcopy(MIXS), copy.deepcopy(MIXC)
+D0 = (copy.deepcopy(bts.DEFAULT_CFG), copy.deepcopy(rb.DEFAULTS), tuple(te.DROP_KEYS))
+ser = run(MIXP, MIXS, MIXC)
+check("r30/mixed-conserve", isinstance(ser, dict) and acct(ser) == len(MIXS), str(ser if not isinstance(ser, dict) else (acct(ser), len(MIXS), ser["dropped"])))
+with ThreadPoolExecutor(64) as ex:
+    par = list(ex.map(lambda _: run(MIXP, MIXS, MIXC), range(64)))
+check("r30/threads64-same", all(repr(x) == repr(ser) for x in par) and isinstance(ser, dict))
+check("r30/inputs-unchanged", MIXS == S0m and MIXC == C0 and all(MIXP[k].equals(P0[k]) and list(MIXP[k].dtypes) == list(P0[k].dtypes) for k in P0))
+check("r30/module-defaults-unchanged", bts.DEFAULT_CFG == D0[0] and rb.DEFAULTS == D0[1] and tuple(te.DROP_KEYS) == D0[2])
 print(f"斷言 {N[0]}；失敗 {len(FAILS)}")
 for f in FAILS: print("FAIL", f)
 sys.exit(1 if FAILS else 0)

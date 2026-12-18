@@ -15,6 +15,8 @@
 進場：訊號日次一交易日開盤；出場：evaluate_exit（同日同時觸及＝先算停損，保守）。
 未模擬（需另行敏感度）：跌停開盤不可賣、停利優先版本、波動調整部位（預設關閉）、營收公告提前 3 日。
 資料結束前尚未出場者列為 unfinished，不計入已平倉統計。
+輸入守恆：每筆有效訊號都會落在 trades／unfinished／dropped 其一（訊號日不在價格日期內也照常處理）；
+進場日開盤不是有限正數者列為 dropped["bad_entry_price"]，只排除該筆。
 """
 import math
 
@@ -23,7 +25,7 @@ import pandas as pd
 import bt_strategy as bts
 import risk_budget as rb
 
-DROP_KEYS = ("sector_cap", "breaker", "rule_slots", "cooldown", "capacity", "limit_up_buy", "no_price", "no_next_day", "duplicate")
+DROP_KEYS = ("sector_cap", "breaker", "rule_slots", "cooldown", "capacity", "limit_up_buy", "no_price", "no_next_day", "duplicate", "bad_entry_price")
 
 
 def _opts(o):
@@ -67,7 +69,9 @@ def simulate(prices, signals, cfg=None, sector_of=None, opts=None):
     if not by_day:
         return out
     all_days = sorted({t for df in prices.values() for t in df.index})
-    days = [d for d in all_days if min(by_day) <= d <= max(by_day)]
+    panel = set(all_days)
+    # 執行日＝價格日期（訊號區間內）∪ 所有訊號日：週末、早於首日、晚於末日或無價格的訊號都會被處理，不會無聲消失
+    days = sorted({d for d in all_days if min(by_day) <= d <= max(by_day)} | set(by_day))
     pos = []                      # 已排程的部位：sym、rule、sig、entry、exit(None＝尚未出場)、net
     bstate = {}
     win = int(c["cooldown_days"]) * 3 // 2 + 2          # 與 system_scheduler 現行冷卻視窗同公式（20 → 32 日曆日）
@@ -80,10 +84,13 @@ def simulate(prices, signals, cfg=None, sector_of=None, opts=None):
         if c.get("breaker_enabled"):
             closed = [{"exit_date": str(p["exit"].date()), "realized_roi": p["net"] * 100} for p in pos if p["exit"] is not None and p["exit"] <= d]
             closed.sort(key=lambda r: r["exit_date"], reverse=True)
-            paused, _why, bstate = rb.evaluate_breaker(closed[:60], bstate, ds, c)
-            if paused:
-                out["breaker_pause_days"] += 1
-                out["breaker_paused_dates"].append(ds)
+            if d in panel:
+                paused, _why, bstate = rb.evaluate_breaker(closed[:60], bstate, ds, c)
+                if paused:
+                    out["breaker_pause_days"] += 1
+                    out["breaker_paused_dates"].append(ds)
+            else:                                      # 非價格日的訊號日：只讀判定，不改熔斷狀態與暫停日數
+                paused = rb.evaluate_breaker(closed[:60], bstate, ds, c)[0]
         else:
             paused = False
         if not sigs:
@@ -124,7 +131,13 @@ def simulate(prices, signals, cfg=None, sector_of=None, opts=None):
                 drops["no_next_day"] += 1
                 continue
             e = nxt[0]
-            E = float(df.loc[e, "Open"])
+            try:
+                E = float(df.loc[e, "Open"])
+            except (TypeError, ValueError, OverflowError):
+                E = float("nan")
+            if not (math.isfinite(E) and E > 0):          # NaN／Inf／0／負數／非數字：不建交易、不呼叫 evaluate_exit
+                drops["bad_entry_price"] += 1
+                continue
             if o.get("block_limit_up_buy"):
                 rdf = raw.get(s["symbol"])
                 if rdf is None or e not in rdf.index or rdf.index.get_loc(e) == 0:
