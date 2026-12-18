@@ -18,12 +18,13 @@ class FakeStorage:
         self.objects = {}
         self.bucket_created = False
         self.fail_put_paths = set()
+        self.fail_put_suffixes = set()      # R36：分片路徑改為 generation 後，以尾碼指定要失敗的分片
 
     def ensure_bucket(self):
         self.bucket_created = True
 
     def put(self, path, data):
-        if path in self.fail_put_paths:
+        if path in self.fail_put_paths or any(path.endswith(x) for x in self.fail_put_suffixes):
             raise bcs.StoreError(f"上傳 {path} 失敗 HTTP 500")
         self.objects[path] = bytes(data)
 
@@ -92,7 +93,9 @@ class BtCacheStoreTest(unittest.TestCase):
     def test_checksum_mismatch_writes_nothing(self):
         _write(os.path.join(self.src, "a.pkl"), b"data")
         bcs.push(self.src, self.store)
-        self.store.objects["btcache/part-000.tar.gz"] = b"corrupted"
+        part0 = [k for k in self.store.objects if k.endswith("part-000.tar.gz")]
+        self.assertEqual(len(part0), 1)
+        self.store.objects[part0[0]] = b"corrupted"
         dst = os.path.join(self.base, "dst", "btcache")
         with self.assertRaises(bcs.StoreError):
             bcs.pull(dst, self.store)
@@ -125,7 +128,7 @@ class BtCacheStoreTest(unittest.TestCase):
 
     def test_push_failure_raises_and_manifest_not_written(self):
         _write(os.path.join(self.src, "a.pkl"), b"data")
-        self.store.fail_put_paths.add("btcache/part-000.tar.gz")
+        self.store.fail_put_suffixes.add("part-000.tar.gz")
         with self.assertRaises(bcs.StoreError):
             bcs.push(self.src, self.store)
         self.assertNotIn("btcache/manifest.json", self.store.objects)
