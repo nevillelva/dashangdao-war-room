@@ -16,11 +16,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import subprocess
 import sys
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -1160,13 +1163,107 @@ def pit_check(frames: dict, P: Params, T0) -> bool:
     return True
 
 
-def split_dates(cal, P, warm=26):
+def split_dates(cal, P, warm=26, include_final=True):
+    """include_final=False 時完全不產生/不回傳最終保留區日期（鎖取得前不得讀取 final split）。"""
     d = [x for k, x in enumerate(cal) if k >= warm]
     n = len(d)
     if n < 30:
         raise ProbeError("可用交易日不足以做 60/20/20 切分")
     a, b = int(n * 0.6), int(n * 0.8)
-    return {"train": d[:a - 1], "validation": d[a:b - 1], "final": d[b:]}
+    out = {"train": d[:a - 1], "validation": d[a:b - 1]}
+    if include_final:
+        out["final"] = d[b:]
+    return out
+
+
+def final_dates(cal, P, warm=26):
+    """只在 final_run.lock 取得之後才可呼叫。"""
+    return split_dates(cal, P, warm)["final"]
+
+
+# ───────────────────────── final holdout 跨程序原子鎖 ─────────────────────────
+class FinalLockError(ProbeError):
+    """final holdout 鎖無法取得（已存在、損壞、目錄不可寫或未提供 out_dir）；一律拒絕，不讀 final。"""
+
+
+FINAL_LOCK_NAME = "final_run.lock"
+_TAIPEI = timezone(timedelta(hours=8))   # 台灣無日光節約時間
+
+
+def _head_sha() -> str:
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=os.path.dirname(os.path.abspath(__file__)),
+                           capture_output=True, text=True, timeout=10)
+        v = r.stdout.strip()
+        return v if r.returncode == 0 and len(v) == 40 and all(c in "0123456789abcdef" for c in v) else "UNKNOWN"
+    except Exception:
+        return "UNKNOWN"
+
+
+def _params_summary(P) -> dict:
+    blob = json.dumps(P.__dict__, ensure_ascii=False, sort_keys=True, default=str)
+    return {"params_sha256": hashlib.sha256(blob.encode("utf-8")).hexdigest(), "params_head": blob[:512], "params_truncated": len(blob) > 512}
+
+
+class FinalLock:
+    """以 O_CREAT|O_EXCL 原子建立；內容記錄 UTC/Taipei 時間、PID、head SHA、參數摘要與狀態。
+    取得後任何例外/崩潰都不自動釋放（鎖檔保留，狀態停在 ACQUIRED_RUNNING 或 FAILED_AFTER_LOCK）。"""
+
+    def __init__(self, path: str, fd: int, info: dict):
+        self.path, self._fd, self.info = path, fd, info
+
+    def _write(self):
+        data = json.dumps(self.info, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        os.ftruncate(self._fd, 0)
+        os.lseek(self._fd, 0, os.SEEK_SET)
+        off = 0
+        while off < len(data):
+            off += os.write(self._fd, data[off:])
+        os.fsync(self._fd)
+
+    def finish(self, status: str, error: str | None = None):
+        now = datetime.now(timezone.utc)
+        self.info.update(status=status, finished_utc=now.isoformat(), finished_taipei=now.astimezone(_TAIPEI).isoformat())
+        if error:
+            self.info["error_type"] = error[:200]
+        try:
+            self._write()
+        finally:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = -1
+
+
+def acquire_final_lock(out_dir, P) -> FinalLock:
+    """必須在第一次讀取 final holdout（final 日期、pit_check、Runner.events(final)）之前呼叫。
+    鎖已存在（含空檔／損壞內容）→ FinalLockError，不刪除、不覆寫、不讀內容。"""
+    if not out_dir or not isinstance(out_dir, (str, os.PathLike)):
+        raise FinalLockError("未提供 out_dir：無法建立 final_run.lock，拒絕執行最終保留區")
+    out_dir = os.fspath(out_dir)
+    path = os.path.join(out_dir, FINAL_LOCK_NAME)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        raise FinalLockError("最終保留區已被取得或已執行（final_run.lock 已存在）；拒絕執行，鎖保持原狀") from None
+    except OSError as e:
+        raise FinalLockError(f"無法建立 final_run.lock（{type(e).__name__}）：拒絕執行最終保留區") from None
+    now = datetime.now(timezone.utc)
+    info = {"status": "ACQUIRED_RUNNING", "pid": os.getpid(), "acquired_utc": now.isoformat(),
+            "acquired_taipei": now.astimezone(_TAIPEI).isoformat(), "head_sha": _head_sha(), **_params_summary(P)}
+    lk = FinalLock(path, fd, info)
+    try:
+        lk._write()
+    except OSError:
+        # 鎖檔已存在（由本程序建立）；寫入狀態失敗時仍保留鎖，不自動重跑
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise FinalLockError("final_run.lock 已建立但無法寫入狀態：鎖保留，拒絕執行最終保留區") from None
+    return lk
 
 
 def run_probe(frames: dict, P: Params, out_dir: str | None = None, data_source: str = "UNKNOWN"):
@@ -1184,7 +1281,7 @@ def run_probe(frames: dict, P: Params, out_dir: str | None = None, data_source: 
     if data_source != "REAL":
         rep["reasons"].append(f"資料來源標示為 {data_source}（非 REAL）：不得產生研究 PASS")
     try:
-        sp = split_dates(store.cal, P)
+        sp = split_dates(store.cal, P, include_final=False)   # 鎖取得前不讀 final 日期
     except ProbeError as e:
         rep.update(verdict="INCONCLUSIVE", reasons=rep["reasons"] + [str(e)]); return rep, pd.DataFrame()
     rep["splits"] = {k: [str(v[0])[:10], str(v[-1])[:10], len(v)] for k, v in sp.items()}
@@ -1210,28 +1307,30 @@ def run_probe(frames: dict, P: Params, out_dir: str | None = None, data_source: 
     best = sorted(okv, key=lambda x: (-x[0], x[1]))[0][1]
     w, r = best.split("|"); Pf = replace(P, weights=w, r_min=float(r))
     rep["validation"]["chosen"] = best
-    lock = os.path.join(out_dir, "final_run.lock") if out_dir else None
-    if lock and os.path.exists(lock):
-        raise ProbeError("最終保留區已執行過一次（final_run.lock 存在），拒絕再次執行/調參")
-    T0 = sp["final"][len(sp["final"]) // 2]
-    pit_ok = bool(pit_check(frames, Pf, T0))
-    ev = R.events(Pf, sp["final"])
-    res = {}
-    for m in MODELS:
-        c = criteria(ev, m, Pf)
-        sens = {}
-        for s in (0.8, 1.2):
-            es = R.events(Pf.scaled(s), sp["final"])
-            sens[str(s)] = all(criteria(es, m, Pf.scaled(s))["checks"].values()) if len(es) else False
-        c["checks"]["sensitivity_pm20_no_flip"] = all(sens.values())
-        c["sensitivity_each_all_pass"] = sens
-        c["checks"]["point_in_time_future_tamper_ok"] = pit_ok
-        c["stratification"] = stratification(ev, m)
-        res[m] = c
-    if lock:
-        os.makedirs(out_dir, exist_ok=True)
-        with open(lock, "w") as fh:
-            fh.write("final holdout executed once\n")
+    # ── final holdout 閘門：先以 O_EXCL 原子取得鎖，之後才可讀 final 日期／pit_check／events(final) ──
+    lock = acquire_final_lock(out_dir, P)
+    try:
+        sp_final = final_dates(store.cal, P)
+        rep["splits"]["final"] = [str(sp_final[0])[:10], str(sp_final[-1])[:10], len(sp_final)]
+        T0 = sp_final[len(sp_final) // 2]
+        pit_ok = bool(pit_check(frames, Pf, T0))
+        ev = R.events(Pf, sp_final)
+        res = {}
+        for m in MODELS:
+            c = criteria(ev, m, Pf)
+            sens = {}
+            for s in (0.8, 1.2):
+                es = R.events(Pf.scaled(s), sp_final)
+                sens[str(s)] = all(criteria(es, m, Pf.scaled(s))["checks"].values()) if len(es) else False
+            c["checks"]["sensitivity_pm20_no_flip"] = all(sens.values())
+            c["sensitivity_each_all_pass"] = sens
+            c["checks"]["point_in_time_future_tamper_ok"] = pit_ok
+            c["stratification"] = stratification(ev, m)
+            res[m] = c
+    except BaseException as e:      # 例外或 KeyboardInterrupt：鎖保留並標記，禁止自動重跑 final
+        lock.finish("FAILED_AFTER_LOCK", error=type(e).__name__)
+        raise
+    lock.finish("COMPLETED")
     rep["final"] = {"config": best, "models": res}
     nF = min(res[m]["group_metrics"]["F"].get("filled", 0) for m in MODELS)
     flags = [r_ for r_ in rep["reasons"]]
@@ -1327,7 +1426,7 @@ def _dump(rep, ev, out):
     (e[[c for c in fcols if c in e.columns]] if len(e) else pd.DataFrame(columns=fcols)).to_csv(os.path.join(out, "fills_and_unfilled_detail.csv"), index=False)
 
 
-EXIT = {"PASS": 0, "BLOCKED": 2, "INCONCLUSIVE": 3, "FAIL": 4}
+EXIT = {"PASS": 0, "BLOCKED": 2, "INCONCLUSIVE": 3, "FAIL": 4, "LOCKED": 5}
 
 
 def main(argv=None):
@@ -1352,6 +1451,8 @@ def main(argv=None):
             _dump(rep, None, a.out); print("verdict: BLOCKED —", e); return EXIT["BLOCKED"]
         try:
             rep, ev = run_probe(fr, Params(), out_dir=a.out, data_source=src)
+        except FinalLockError as e:
+            print("verdict: LOCKED —", e); return EXIT["LOCKED"]   # 不寫入 out_dir，不覆寫既有報告或鎖
         except DataMissing as e:
             rep, ev = {"verdict": "BLOCKED", "reasons": [str(e)]}, None
         _dump(rep, ev, a.out); print("verdict:", rep["verdict"]); return EXIT[rep["verdict"]]

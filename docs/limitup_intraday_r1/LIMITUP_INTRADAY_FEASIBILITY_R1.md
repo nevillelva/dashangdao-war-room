@@ -1,5 +1,7 @@
 # 漲停候選當沖可行性研究 R1
 
+> **R39 更正（2026-12-19）：** 本檔「六項全部不可得」的分類過度，已由 `DATA_AVAILABILITY_R2.md` 取代（A 公開可補／B 僅能部分補／C 需授權付費）。真實研究仍為 BLOCKED。
+
 日期：2026-12-19　分支：`research/limitup-intraday-feasibility-r1`（基底 main 5679182，與 PR #25、空頭反轉分支皆無承接關係）
 
 ## 結論

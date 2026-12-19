@@ -698,5 +698,259 @@ class CliAndDataContractTests(unittest.TestCase):
             self.assertEqual(L.availability(d)["missing_required"], [])
 
 
+
+
+# ───────────────────────── R39：final_run.lock 跨程序原子鎖 ─────────────────────────
+import inspect  # noqa: E402
+
+_LOCK_WORKER = r"""
+import sys, os, json, time
+sys.path.insert(0, sys.argv[1])
+import limitup_intraday_probe as L
+out, start = sys.argv[2], sys.argv[3]
+while not os.path.exists(start):
+    time.sleep(0.005)
+try:
+    lk = L.acquire_final_lock(out, L.Params())
+    time.sleep(0.2)
+    lk.finish("COMPLETED")
+    print(json.dumps({"outcome": "ACQUIRED", "pid": os.getpid()}))
+except L.FinalLockError:
+    print(json.dumps({"outcome": "REFUSED", "pid": os.getpid()}))
+"""
+
+_PIPE_WORKER = r"""
+import sys, os, json, time
+sys.path.insert(0, sys.argv[1])
+import limitup_intraday_probe as L
+out, start = sys.argv[2], sys.argv[3]
+rec = {"pit_called": False, "final_dates_called": False, "events_dates": [], "outcome": None}
+L.lift_stat = lambda ev, min_f=30: 0.0
+def _pit(*a, **k):
+    rec["pit_called"] = True; time.sleep(3); return True
+L.pit_check = _pit
+_fd = L.final_dates
+def _final_dates(*a, **k):
+    rec["final_dates_called"] = True; return _fd(*a, **k)
+L.final_dates = _final_dates
+_ev = L.Runner.events
+def _events(self, P, dates):
+    rec["events_dates"].extend(str(d)[:10] for d in dates); return _ev(self, P, dates)
+L.Runner.events = _events
+fr = L.make_synthetic(6, 60, seed=5)
+P = L.Params()
+while not os.path.exists(start):
+    time.sleep(0.005)
+try:
+    rep, ev = L.run_probe(fr, P, out_dir=out, data_source="SYNTHETIC")
+    rec["outcome"] = "COMPLETED"
+except L.FinalLockError:
+    rec["outcome"] = "LOCKED"
+cal = L.Store(fr, P).cal
+rec["final_range"] = [str(d)[:10] for d in L.split_dates(cal, P)["final"]]
+print(json.dumps(rec))
+"""
+
+
+def _run_workers(script, n, extra_args_fn, timeout=900):
+    import time as _t
+    with tempfile.TemporaryDirectory() as td:
+        w = os.path.join(td, "worker.py")
+        with open(w, "w", encoding="utf-8") as fh:
+            fh.write(script)
+        start = os.path.join(td, "GO")
+        procs = [subprocess.Popen([sys.executable, "-W", "error", w, HERE] + extra_args_fn(td, start, i), stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) for i in range(n)]
+        _t.sleep(1.0)
+        with open(start, "w") as fh:
+            fh.write("go")
+        outs = []
+        for pr in procs:
+            o, e = pr.communicate(timeout=timeout)
+            outs.append((pr.returncode, o, e))
+        return outs
+
+
+def _read_lock(out_dir):
+    with open(os.path.join(out_dir, "final_run.lock"), "rb") as fh:
+        return fh.read()
+
+
+class FinalLockAtomicTests(unittest.TestCase):
+    def test_source_uses_o_excl_not_check_then_act(self):
+        src = inspect.getsource(L.acquire_final_lock)
+        self.assertIn("O_EXCL", src); self.assertIn("O_CREAT", src)
+        self.assertNotIn("os.path.exists", src)
+        self.assertNotIn("os.remove", src); self.assertNotIn("os.unlink", src)
+        rp = inspect.getsource(L.run_probe)
+        self.assertNotIn("os.path.exists", rp)
+        self.assertLess(rp.index("acquire_final_lock"), rp.index("final_dates("))
+        self.assertLess(rp.index("acquire_final_lock"), rp.index("pit_check("))
+
+    def test_16_processes_exactly_one_acquires(self):
+        with tempfile.TemporaryDirectory() as out:
+            outs = _run_workers(_LOCK_WORKER, 16, lambda td, start, i: [out, start])
+            res = [json.loads(o.strip().splitlines()[-1]) for rc, o, e in outs if rc == 0]
+            self.assertEqual(len(res), 16, [e[-300:] for rc, o, e in outs if rc != 0])
+            self.assertEqual(sum(r["outcome"] == "ACQUIRED" for r in res), 1)
+            self.assertEqual(sum(r["outcome"] == "REFUSED" for r in res), 15)
+            info = json.loads(_read_lock(out))
+            winner = [r["pid"] for r in res if r["outcome"] == "ACQUIRED"][0]
+            self.assertEqual(info["pid"], winner); self.assertEqual(info["status"], "COMPLETED")
+
+    def test_two_pipeline_processes_same_out_dir_loser_never_touches_final(self):
+        with tempfile.TemporaryDirectory() as out:
+            outs = _run_workers(_PIPE_WORKER, 2, lambda td, start, i: [out, start])
+            for rc, o, e in outs:
+                self.assertEqual(rc, 0, e[-500:])
+            recs = [json.loads(o.strip().splitlines()[-1]) for rc, o, e in outs]
+            won = [r for r in recs if r["outcome"] == "COMPLETED"]; lost = [r for r in recs if r["outcome"] == "LOCKED"]
+            self.assertEqual((len(won), len(lost)), (1, 1))
+            fin = set(lost[0]["final_range"])
+            self.assertFalse(lost[0]["pit_called"]); self.assertFalse(lost[0]["final_dates_called"])
+            self.assertFalse(set(lost[0]["events_dates"]) & fin)           # 敗者沒有對 final 日期算過任何事件
+            self.assertTrue(won[0]["pit_called"] and won[0]["final_dates_called"])
+            self.assertTrue(set(won[0]["events_dates"]) & fin)
+            self.assertEqual(json.loads(_read_lock(out))["status"], "COMPLETED")
+
+    def test_exception_after_lock_keeps_lock_and_blocks_rerun(self):
+        fr = L.make_synthetic(6, 60, seed=5)
+        calls = {"pit": 0, "final_dates": 0}
+        o_lift, o_pit, o_fd = L.lift_stat, L.pit_check, L.final_dates
+        def boom(*a, **k):
+            calls["pit"] += 1; raise RuntimeError("injected failure after lock")
+        def fd(*a, **k):
+            calls["final_dates"] += 1; return o_fd(*a, **k)
+        L.lift_stat = lambda ev, min_f=30: 0.0; L.pit_check = boom; L.final_dates = fd
+        try:
+            with tempfile.TemporaryDirectory() as out:
+                with self.assertRaises(RuntimeError):
+                    L.run_probe(fr, P, out_dir=out, data_source="SYNTHETIC")
+                self.assertEqual(calls, {"pit": 1, "final_dates": 1})
+                raw = _read_lock(out); info = json.loads(raw)
+                self.assertEqual(info["status"], "FAILED_AFTER_LOCK"); self.assertEqual(info["error_type"], "RuntimeError")
+                for k in ("pid", "head_sha", "params_sha256", "acquired_utc", "acquired_taipei", "finished_utc"):
+                    self.assertIn(k, info)
+                self.assertEqual(info["pid"], os.getpid())
+                with self.assertRaises(L.FinalLockError):
+                    L.run_probe(fr, P, out_dir=out, data_source="SYNTHETIC")
+                self.assertEqual(calls, {"pit": 1, "final_dates": 1})     # 再跑沒有碰 final
+                self.assertEqual(_read_lock(out), raw)                   # 鎖原封不動
+        finally:
+            L.lift_stat, L.pit_check, L.final_dates = o_lift, o_pit, o_fd
+
+    def test_lock_content_fields_and_time_zones(self):
+        with tempfile.TemporaryDirectory() as out:
+            lk = L.acquire_final_lock(out, P)
+            info = json.loads(_read_lock(out))      # 取得後、結束前：狀態為執行中
+            self.assertEqual(info["status"], "ACQUIRED_RUNNING")
+            self.assertTrue(info["acquired_utc"].endswith("+00:00")); self.assertTrue(info["acquired_taipei"].endswith("+08:00"))
+            self.assertRegex(info["head_sha"], r"^([0-9a-f]{40}|UNKNOWN)$")
+            self.assertEqual(len(info["params_sha256"]), 64)
+            lk.finish("COMPLETED")
+            self.assertEqual(json.loads(_read_lock(out))["status"], "COMPLETED")
+
+    def test_no_out_dir_or_empty_refuses_without_creating_anything(self):
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as d:
+            os.chdir(d)
+            try:
+                for bad in (None, "", 0, [], b""):
+                    with self.assertRaises(L.FinalLockError):
+                        L.acquire_final_lock(bad, P)
+                self.assertEqual(os.listdir(d), [])
+                fr = L.make_synthetic(6, 60, seed=5)
+                o_lift = L.lift_stat; L.lift_stat = lambda ev, min_f=30: 0.0
+                called = []
+                o_fd = L.final_dates; L.final_dates = lambda *a, **k: called.append(1) or o_fd(*a, **k)
+                try:
+                    with self.assertRaises(L.FinalLockError):
+                        L.run_probe(fr, P, out_dir=None, data_source="SYNTHETIC")
+                    self.assertEqual(called, [])
+                finally:
+                    L.lift_stat, L.final_dates = o_lift, o_fd
+                self.assertEqual(os.listdir(d), [])
+            finally:
+                os.chdir(cwd)
+
+    def test_unwritable_locations_refuse(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "afile"); open(f, "w").close()
+            with self.assertRaises(L.FinalLockError):
+                L.acquire_final_lock(os.path.join(f, "sub"), P)          # 父層是檔案
+            if os.geteuid() != 0:                                          # root 不受權限位限制
+                ro = os.path.join(d, "ro"); os.mkdir(ro); os.chmod(ro, 0o555)
+                try:
+                    with self.assertRaises(L.FinalLockError):
+                        L.acquire_final_lock(ro, P)
+                    self.assertEqual(os.listdir(ro), [])
+                finally:
+                    os.chmod(ro, 0o755)
+
+    def test_existing_corrupt_or_odd_locks_are_never_touched(self):
+        cases = {"empty": b"", "garbage": b"\x00\xff not json {{{", "huge": b"x" * 200000, "valid_other": b'{"status":"COMPLETED","pid":1}'}
+        for name, content in cases.items():
+            with tempfile.TemporaryDirectory() as out:
+                path = os.path.join(out, "final_run.lock")
+                with open(path, "wb") as fh:
+                    fh.write(content)
+                before = os.stat(path)
+                with self.assertRaises(L.FinalLockError):
+                    L.acquire_final_lock(out, P)
+                self.assertEqual(_read_lock(out), content, name)
+                self.assertEqual(os.stat(path).st_mtime_ns, before.st_mtime_ns, name)
+        with tempfile.TemporaryDirectory() as out:                         # 同名目錄
+            os.mkdir(os.path.join(out, "final_run.lock"))
+            with self.assertRaises(L.FinalLockError):
+                L.acquire_final_lock(out, P)
+            self.assertTrue(os.path.isdir(os.path.join(out, "final_run.lock")))
+        with tempfile.TemporaryDirectory() as out:                         # 懸空符號連結
+            os.symlink(os.path.join(out, "nowhere"), os.path.join(out, "final_run.lock"))
+            with self.assertRaises(L.FinalLockError):
+                L.acquire_final_lock(out, P)
+            self.assertFalse(os.path.exists(os.path.join(out, "nowhere")))
+
+    def test_very_long_params_are_summarized_not_dumped(self):
+        class Fat:
+            def __init__(self):
+                self.blob = "參" * 300000
+        with tempfile.TemporaryDirectory() as out:
+            lk = L.acquire_final_lock(out, Fat())
+            raw = _read_lock(out)
+            self.assertLess(len(raw), 4000)
+            info = json.loads(raw)
+            self.assertTrue(info["params_truncated"]); self.assertLessEqual(len(info["params_head"]), 512)
+            lk.finish("FAILED_AFTER_LOCK", error="E" * 5000)
+            self.assertLessEqual(len(json.loads(_read_lock(out))["error_type"]), 200)
+
+    def test_non_ascii_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "終局保留區_輸出 目錄", "子資料夾")
+            lk = L.acquire_final_lock(out, P)
+            with self.assertRaises(L.FinalLockError):
+                L.acquire_final_lock(out, P)
+            lk.finish("COMPLETED")
+            self.assertEqual(json.loads(_read_lock(out))["status"], "COMPLETED")
+
+    def test_cli_refuses_with_exit_5_and_does_not_overwrite(self):
+        fr = L.make_synthetic(6, 60, seed=5)
+        o_lift = L.lift_stat; L.lift_stat = lambda ev, min_f=30: 0.0
+        try:
+            with tempfile.TemporaryDirectory() as dd, tempfile.TemporaryDirectory() as out:
+                L.write_dir(fr, dd, "SYNTHETIC")
+                with open(os.path.join(out, "final_run.lock"), "wb") as fh:
+                    fh.write(b'{"status":"COMPLETED"}')
+                with open(os.path.join(out, "report.json"), "w") as fh:
+                    fh.write("PRIOR REPORT")
+                rc = L.main(["run", "--data-dir", dd, "--out", out])
+                self.assertEqual(rc, 5); self.assertNotEqual(rc, 0)
+                self.assertEqual(_read_lock(out), b'{"status":"COMPLETED"}')
+                with open(os.path.join(out, "report.json")) as fh:
+                    self.assertEqual(fh.read(), "PRIOR REPORT")
+                self.assertFalse(os.path.exists(os.path.join(out, "events_detail.csv")))
+        finally:
+            L.lift_stat = o_lift
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
