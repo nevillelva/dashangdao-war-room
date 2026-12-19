@@ -590,6 +590,9 @@ class Source:
     note: str = ""
     license_url: str = LICENSE_URL
     adapter: str = "v1"
+    # UNVERIFIED_LIVE：欄位僅依公開文件／回報建模，尚無官方原始回應佐證。
+    # SCHEMA_VERIFIED_BY_OFFICIAL_SAMPLE：已有官方原始回應樣本（如 GPT 獨立取得、SHA-256 釘住）證明 parser 可解析；
+    #   不代表 Claude 環境直連成功——那由 endpoint_verified_live 表示（目前全部 False）。
     verification: str = "UNVERIFIED_LIVE"   # UNVERIFIED_LIVE | SCHEMA_VERIFIED_BY_OFFICIAL_SAMPLE
     expect: str = "json"                    # json | html
     alt_of: Optional[str] = None            # 同資料的替代 adapter（版本化，不得合併兩者）
@@ -616,7 +619,9 @@ SOURCES: Dict[str, Source] = {s.id: s for s in [
            adapter="v2-web-history", alt_of="tpex_disposition", preference=1,
            note="TPEX 處置歷史查詢（新站）；請求參數／回應格式尚未以真實回應驗證"),
     Source("twse_altered_trading", "TWSE", "altered_trading_events", "events", "https://openapi.twse.com.tw/v1/exchangeReport/TWT85U", _none, parse_altered("TWSE"),
-           snapshot_only=True, note="TWT85U 只有當下快照、不含日期（2026-05 起欄位改英文）；僅格式依公開回報建模"),
+           verification="SCHEMA_VERIFIED_BY_OFFICIAL_SAMPLE", snapshot_only=True,
+           note="GPT 官方樣本 9 列（R42，SHA-256 8d197f0c…）驗證 Code/Name/PeriodicCallAuctionTrading 欄位；"
+                "endpoint_verified_live=False（Claude 環境 403，未直連成功）；只有當下快照、無日期、非 PIT"),
     Source("tpex_altered_trading", "TPEX", "altered_trading_events", "events", "https://www.tpex.org.tw/openapi/v1/tpex_cmode", _none, parse_altered("TPEX"),
            snapshot_only=True, note="tpex_cmode 只有最新一天（變更交易／分盤／管理股／停止交易旗標）；除 Date、SecuritiesCompanyCode、CompanyName、SuspensionOfTrading 外欄位名未驗證"),
     Source("twse_daily", "TWSE", "daily_twse", "daily", "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX", _d_twse, parse_daily("TWSE")),
