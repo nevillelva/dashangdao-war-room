@@ -1,0 +1,12 @@
+{
+  "source": "https://openapi.twse.com.tw/v1/announcement/punish",
+  "retrieved_via": "official indexed public response",
+  "complete": false,
+  "records": [
+    {"Number":"1","Date":"1151218","Code":"059664","Name":"緯穎中信63購01","DispositionPeriod":"115/12/21～115/12/28"},
+    {"Number":"2","Date":"1151217","Code":"1795","Name":"美時","DispositionPeriod":"115/12/18～115/12/24"},
+    {"Number":"3","Date":"1151218","Code":"6614","Name":"資拓宏宇","DispositionPeriod":"115/12/21～115/12/30"},
+    {"Number":"4","Date":"1151215","Code":"8046","Name":"南電","DispositionPeriod":"115/12/16～115/12/22"},
+    {"Number":"5","Date":"1151216","Code":"911868","Name":"同方友友-DR","DispositionPeriod":"115/12/17～115/12/23"}
+  ]
+}

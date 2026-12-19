@@ -67,11 +67,14 @@ class Srv:
                 u = urllib.parse.urlparse(self.path)
                 q = dict(urllib.parse.parse_qsl(u.query))
                 outer.hits.append((u.path, q))
-                status, body, delay = outer.behavior(u.path, q)
+                res = outer.behavior(u.path, q)
+                status, body, delay = res[:3]
+                ctype = res[3] if len(res) > 3 else "application/json"
                 if delay:
                     time.sleep(delay)
                 try:
                     self.send_response(status)
+                    self.send_header("Content-Type", ctype)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
@@ -304,7 +307,7 @@ class T07_Concurrent(Base):
         lock = T.PublishLock(self.out, "daily_twse_staging.csv").acquire()
         try:
             r2 = list(std_behavior)  if False else None
-            code2, rep2, f2 = self.run_t(lambda p, q_: (200, twse_day(q_["date"][:4] + "-" + q_["date"][4:6] + "-" + q_["date"][6:], good_twse_rows("9999")), 0),
+            code2, rep2, f2 = self.run_t(lambda p, q_: (200, twse_day(q_["date"][:4] + "-" + q_["date"][4:6] + "-" + q_["date"][6:], good_twse_rows() + good_twse_rows("9999")), 0),
                                          ["twse_daily"], start="2026-12-14", end="2026-12-14")
         finally:
             lock.release()
@@ -443,10 +446,21 @@ class T11_DateTime(unittest.TestCase):
 
 class T13_BClass(Base):
     def test_unidentified_sources_exit_nonzero_no_file(self):
-        code, rep, f = self.run_t(std_behavior, ["tpex_delisting", "twse_altered_trading"])
+        dummy = T.Source("dummy_unidentified", "TWSE", "altered_trading_events", "events", None, T._none, None, note="未識別")
+        T.SOURCES["dummy_unidentified"] = dummy
+        try:
+            code, rep, f = self.run_t(std_behavior, ["dummy_unidentified"])
+        finally:
+            del T.SOURCES["dummy_unidentified"]
         self.assertEqual(code, T.EXIT["DATA_INVALID"]); self.assertEqual(len(self.srv.hits), 0)
-        self.assertEqual(rep["source_runs"]["tpex_delisting"]["status"], "SOURCE_NOT_IDENTIFIED")
+        self.assertEqual(rep["source_runs"]["dummy_unidentified"]["status"], "SOURCE_NOT_IDENTIFIED")
         self.assertEqual(os.listdir(os.path.join(self.out, "staging")) if os.path.isdir(os.path.join(self.out, "staging")) else [], [])
+
+    def test_formerly_unidentified_sources_are_now_registered(self):  # R41 Medium 1
+        for sid in ("twse_altered_trading", "tpex_altered_trading", "tpex_delisting"):
+            self.assertIsNotNone(T.SOURCES[sid].url, sid); self.assertIsNotNone(T.SOURCES[sid].parser, sid)
+        self.assertTrue(T.SOURCES["twse_altered_trading"].url.endswith("/exchangeReport/TWT85U"))
+        self.assertTrue(T.SOURCES["tpex_altered_trading"].url.endswith("/openapi/v1/tpex_cmode"))
 
     def test_snapshot_never_pit_and_pit_incomplete(self):
         snap = json.dumps([{"公司代號": "2330", "公司簡稱": "台積電", "產業別": "24", "上市日期": "19940905", "出表日期": "20261219"}], ensure_ascii=False).encode()
