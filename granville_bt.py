@@ -83,7 +83,20 @@ def _bench(clean: Dict[str, pd.DataFrame]) -> Dict[int, pd.Series]:
     return res
 
 
+ANOM_MOVE = 0.115      # 單日收盤／開盤相對前收超過 ±11.5%（台股漲跌幅 10%，新上市前5日、ETF 另計）視為疑似資料異常
+ANOM_RANGE = 0.25      # 單日 高/低−1 > 25% 視為疑似資料異常
 EVENT_COLS = ["symbol", "date", "code", "H", "ret", "bench", "mae_long", "mfe_long", "mae_short", "side", "dev_prev"]
+
+
+def anomaly_mask(d: pd.DataFrame) -> np.ndarray:
+    """疑似資料異常的K線（跳空／漲跌幅超過限制、日內振幅過大）。未還原的股票分割、錯誤報價、缺日造成的多日跳空都會被抓到；
+    回測時含這些K線的事件整筆略過並計數，不修補。"""
+    pc = d["close"].shift(1)
+    a = ((d["close"] / pc - 1).abs() > ANOM_MOVE) | ((d["open"] / pc - 1).abs() > ANOM_MOVE) | ((d["high"] / d["low"] - 1) > ANOM_RANGE)
+    return a.fillna(False).to_numpy()
+
+
+SKIPPED = {"anomaly": 0, "one_price_bar": 0, "calendar_gap": 0, "dedupe": 0}
 
 
 def events_for(clean: Dict[str, pd.DataFrame], cfg: Optional[dict] = None, codes=None) -> pd.DataFrame:
@@ -92,6 +105,7 @@ def events_for(clean: Dict[str, pd.DataFrame], cfg: Optional[dict] = None, codes
     for sym, d in clean.items():
         sigs = G.detect_signals(d, cfg, codes)
         pos = {ts: i for i, ts in enumerate(d.index)}
+        anom = anomaly_mask(d)
         last_end: Dict[str, Dict[int, int]] = {}
         for s in sigs:
             t = pos[pd.Timestamp(s["date"])]
@@ -100,13 +114,19 @@ def events_for(clean: Dict[str, pd.DataFrame], cfg: Optional[dict] = None, codes
                     continue                                   # 尚無足夠後續K線（不外插）
                 key = last_end.setdefault(s["code"], {})
                 if key.get(H, -1) >= t:                        # 同碼持有期內重複 → 略過
+                    SKIPPED["dedupe"] += 1
+                    continue
+                if anom[max(0, t - 1):t + H + 1].any():        # 訊號前一日到出場日之間有疑似資料異常 → 略過
+                    SKIPPED["anomaly"] += 1
                     continue
                 ent = d.iloc[t + 1]
                 if ent.open == ent.high == ent.low == ent.close:   # 一字K：買不到
+                    SKIPPED["one_price_bar"] += 1
                     continue
                 ex = d.iloc[t + H]
                 gaps = np.diff(d.index[t:t + H + 1].values).astype("timedelta64[D]").astype(int)
                 if (gaps > 10).any():
+                    SKIPPED["calendar_gap"] += 1
                     continue
                 win = d.iloc[t + 1:t + H + 1]
                 ret = ex.close / ent.open - 1
@@ -179,7 +199,8 @@ def render_report(summary, b4, gaps, meta) -> str:
     else:
         L += [f"## 狀態：已執行（資料池 {meta['n_symbols']} 檔，{meta['first']} ~ {meta['last']}；不足資料 {len(gaps)} 檔）", "",
               "> 既有記錄「查2 +0.30%、查3∧查2 +1.08%」為舊回測記錄，**非本輪重算、非葛蘭碧績效**。",
-              "> 存活者偏差、基準為資料池平均、未計借券費；樣本小的格子請勿過度解讀。", "",
+              "> 存活者偏差、基準為資料池平均、未計借券費；樣本小的格子請勿過度解讀。",
+              f"> 略過事件（H=5/10/20 各別計次）：{meta['skipped_events']}；異常K線規則：{meta['anomaly_rule']}。", "",
               "## 一、八法則（成本 0.585%；進場＝訊號隔日開盤；出場＝第 H 根收盤）", "",
               "| 代碼 | H | 視角 | 區間 | n | 勝率 | 平均 | 中位數 | 超額平均 | 超額勝率 | 平均不利 | 最差不利 |", "|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in summary:
@@ -215,10 +236,14 @@ def run(frames: Dict[str, pd.DataFrame], out_dir: str, reason_if_empty: str = ""
         summary, b4 = [], []
         ev = pd.DataFrame()
     else:
+        for k in SKIPPED:
+            SKIPPED[k] = 0
         ev = events_for(clean)
+        skipped_main = dict(SKIPPED)
         summary, b4 = summarize(ev), b4_special(clean)
         meta = {"status": "VERIFIED", "reason": "", "n_symbols": len(clean),
-                "first": str(min(d.index[0] for d in clean.values()).date()), "last": str(max(d.index[-1] for d in clean.values()).date())}
+                "first": str(min(d.index[0] for d in clean.values()).date()), "last": str(max(d.index[-1] for d in clean.values()).date()),
+                "skipped_events": skipped_main, "anomaly_rule": f"|close或open/前收−1|>{ANOM_MOVE:.1%} 或 高/低−1>{ANOM_RANGE:.0%}"}
     with open(os.path.join(out_dir, "granville_bt_report.md"), "w", encoding="utf-8") as f:
         f.write(render_report(summary, b4, gaps, meta))
     with open(os.path.join(out_dir, "granville_bt_summary.json"), "w", encoding="utf-8") as f:

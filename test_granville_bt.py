@@ -25,6 +25,24 @@ def frames_b1(extra=()):
 
 
 class TestBacktestMechanics(unittest.TestCase):
+    def setUp(self):
+        # 合成情境的跳空較大；機制測試時暫時放寬異常K線門檻（異常規則另有專屬測試用預設值）
+        self._old = (B.ANOM_MOVE, B.ANOM_RANGE)
+        B.ANOM_MOVE, B.ANOM_RANGE = 0.5, 1.0
+
+    def tearDown(self):
+        B.ANOM_MOVE, B.ANOM_RANGE = self._old
+
+    def test_anomaly_guard_skips_event_with_default_threshold(self):
+        B.ANOM_MOVE, B.ANOM_RANGE = self._old
+        c = U + [118] * 6 + [132, 134, 136, 138, 140, 142, 144, 146, 148, 150, 152, 154]   # 118→132 = +11.9% > 11.5%
+        clean, _ = B.prepare({"AAA": mk(c)})
+        for k in B.SKIPPED:
+            B.SKIPPED[k] = 0
+        ev = B.events_for(clean, codes=["B1"])
+        self.assertTrue(ev.empty)
+        self.assertGreater(B.SKIPPED["anomaly"], 0)
+
     def test_entry_next_open_exit_close_and_cost(self):
         c = U + [118] * 6 + [132, 134, 136, 138, 140, 142, 144, 146, 148, 150, 152, 154]
         df = mk(c)

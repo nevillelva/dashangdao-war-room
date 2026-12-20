@@ -2105,15 +2105,11 @@ def render_kline_chart(symbol, hist, key_suffix=""):
                                               key=f"kline_granville_{symbol}{key_suffix}"):
         try:
             import granville as _GV
-            _gv_st = _GV.status(_full)
-            if _gv_st["status"] != "OK":
-                st.caption(f"葛蘭碧訊號：資料不足（{_gv_st['reason']}）")
-            else:
-                _gv_sigs = _GV.detect_signals(_full, start=_full.index[-_n_show].strftime('%Y-%m-%d'))
-                for _tr in _GV.marker_traces(go, _gv_sigs, list(df.index), df):
-                    fig.add_trace(_tr, row=1, col=1)
-                if not _gv_sigs:
-                    st.caption("葛蘭碧訊號：近期畫面內沒有觸發任何一條規則。")
+            _gv_traces, _gv_note = _GV.chart_markers(go, _full, df)
+            for _tr in _gv_traces:
+                fig.add_trace(_tr, row=1, col=1)
+            if _gv_note:
+                st.caption(_gv_note)
         except Exception as _gv_e:  # 訊號層失敗不得影響K線圖本體
             st.caption(f"葛蘭碧訊號暫時無法計算：{type(_gv_e).__name__}")
 

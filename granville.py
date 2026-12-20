@@ -245,17 +245,31 @@ def scan_universe(frames: Dict[str, pd.DataFrame], codes: Optional[Iterable[str]
     return {"rows": rows, "missing": missing}
 
 
-def marker_traces(go, signals: List[dict], visible_dates: List[str], price_df: pd.DataFrame) -> list:
+def _day_key(x) -> str:
+    """任何日期型別（Timestamp／datetime／date／numpy datetime64／字串）統一成 YYYY-MM-DD；無法解析回傳空字串。"""
+    try:
+        return pd.Timestamp(x).strftime("%Y-%m-%d")
+    except Exception:
+        return ""
+
+
+def marker_traces(go, signals: List[dict], visible_dates, price_df: pd.DataFrame) -> list:
     """圖表標記：回傳 plotly traces（買進訊號畫在最低價下方、賣出畫在最高價上方）。
-    visible_dates：圖上類別軸標籤（YYYY-MM-DD）；不在圖內的訊號不畫。同日多訊號合併成一個標記，hover 列出全部。"""
-    vis = set(visible_dates)
+    visible_dates：圖上的日期（字串、Timestamp、DatetimeIndex 皆可，內部統一成 YYYY-MM-DD 比對）；不在圖內的訊號不畫。
+    price_df：圖上用的 OHLC（index 同樣可為任何日期型別）。x 座標輸出為圖上實際使用的日期字串（與類別軸標籤一致）。
+    同日多訊號合併成一個標記，hover 列出全部。"""
+    vis = {k for k in (_day_key(d) for d in list(visible_dates)) if k}
+    pdf = price_df.copy()
+    pdf.index = [_day_key(d) for d in pdf.index]
+    pdf = pdf[~pdf.index.duplicated(keep="last")]
     by_day: Dict[str, list] = {}
     for s in signals:
-        if s["date"] in vis:
-            by_day.setdefault(s["date"], []).append(s)
+        k = _day_key(s["date"])
+        if k in vis and k in pdf.index:
+            by_day.setdefault(k, []).append(s)
     traces = []
-    lo = price_df["Low"] if "Low" in price_df.columns else price_df["low"]
-    hi = price_df["High"] if "High" in price_df.columns else price_df["high"]
+    lo = pdf["Low"] if "Low" in pdf.columns else pdf["low"]
+    hi = pdf["High"] if "High" in pdf.columns else pdf["high"]
     for side, sym, color, pos in (("買", "triangle-up", "#ffd54f", "below"), ("賣", "triangle-down", "#40c4ff", "above")):
         xs, ys, txt, hov = [], [], [], []
         for day, ss in sorted(by_day.items()):
@@ -272,3 +286,17 @@ def marker_traces(go, signals: List[dict], visible_dates: List[str], price_df: p
                                      textfont=dict(color=color, size=11), hovertext=hov, hoverinfo="text",
                                      name=f"葛蘭碧{side}訊號"))
     return traces
+
+
+def chart_markers(go, full_df: pd.DataFrame, view_df: pd.DataFrame, cfg: Optional[dict] = None):
+    """主圖用：full_df＝完整日K（用來算訊號，只含當日以前資料的規則），view_df＝畫面內K線（index 任何日期型別）。
+    回傳 (traces, notice)：notice 為給使用者看的說明（資料不足／畫面內無訊號／空字串＝有標記）。"""
+    st = status(full_df, cfg)
+    if st["status"] != "OK":
+        return [], f"葛蘭碧訊號：資料不足（{st['reason']}）"
+    start = _day_key(view_df.index[0])
+    sigs = detect_signals(full_df, cfg, start=start)
+    traces = marker_traces(go, sigs, list(view_df.index), view_df)
+    if not traces:
+        return [], "葛蘭碧訊號：畫面內這段期間沒有觸發任何一條規則。"
+    return traces, ""

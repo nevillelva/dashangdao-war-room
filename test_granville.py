@@ -213,6 +213,84 @@ class TestChartOutput(unittest.TestCase):
         self.assertEqual(G.marker_traces(go, G.detect_signals(df), ["1999-01-01"], df), [])
 
 
+class TestChartDatetimeIndexIntegration(unittest.TestCase):
+    """【R45】主程式實際型別：日K 的 index 是 DatetimeIndex（非字串），訊號日期是 YYYY-MM-DD 字串。"""
+
+    def _go(self):
+        import plotly.graph_objects as go
+        return go
+
+    def test_marker_traces_accepts_datetimeindex_for_both_args(self):
+        df = mk(U + [118] * 2 + [132])
+        self.assertIsInstance(df.index, pd.DatetimeIndex)
+        sigs = G.detect_signals(df, G.cfg_with(b4_dev_pct=-1.5))
+        tr = G.marker_traces(self._go(), sigs, df.index, df)                 # visible_dates 直接給 DatetimeIndex
+        self.assertEqual([t.name for t in tr], ["葛蘭碧買訊號"])
+        t = tr[0]
+        last = df.index[-1]
+        self.assertEqual(list(t.x), [last.strftime("%Y-%m-%d")])
+        self.assertAlmostEqual(t.y[0], float(df.loc[last, "Low"]) * 0.985, places=6)   # 買訊號在最低價下方
+        self.assertEqual(t.text[0], "B2+B4")
+        self.assertIn("假跌破後收復上揚季線", t.hovertext[0]); self.assertIn("負乖離過大反彈", t.hovertext[0])
+        self.assertIn("MA60", t.hovertext[0]); self.assertIn("乖離", t.hovertext[0])
+
+    def test_sell_marker_above_high_with_datetimeindex(self):
+        df = mk(D + [160, 150])
+        tr = G.marker_traces(self._go(), G.detect_signals(df), df.index, df)
+        t = [x for x in tr if x.name == "葛蘭碧賣訊號"][0]
+        last = df.index[-1]
+        self.assertAlmostEqual(t.y[0], float(df.loc[last, "High"]) * 1.015, places=6)
+        self.assertIn("S4", t.text[0])
+
+    def test_tz_aware_and_date_objects(self):
+        df = mk(U + [118] * 6 + [132])
+        tz = df.copy(); tz.index = tz.index.tz_localize("Asia/Taipei")
+        sigs = G.detect_signals(df)
+        self.assertTrue(G.marker_traces(self._go(), sigs, tz.index, tz))
+        self.assertTrue(G.marker_traces(self._go(), sigs, [d.date() for d in df.index], df))
+        self.assertTrue(G.marker_traces(self._go(), sigs, [d.strftime("%Y-%m-%d") for d in df.index], df))
+
+    def test_chart_markers_main_path_like_dashangdao(self):
+        """仿 render_kline_chart：full＝完整歷史（DatetimeIndex），view＝尾端 60 根並把 index 轉成字串。"""
+        full = mk(U + [118] * 6 + [132] + [133] * 20)
+        view = full.tail(60).copy(); view.index = view.index.strftime("%Y-%m-%d")
+        tr, note = G.chart_markers(self._go(), full, view)
+        self.assertEqual(note, "")
+        self.assertTrue(any("B1" in x for t in tr for x in t.text))
+        for t in tr:
+            self.assertTrue(set(t.x) <= set(view.index))               # 標記 x 必須是圖上實際類別標籤
+        view2 = full.tail(60).copy()                                   # index 保持 DatetimeIndex 也要能用
+        tr2, note2 = G.chart_markers(self._go(), full, view2)
+        self.assertEqual([list(t.x) for t in tr2], [list(t.x) for t in tr])
+
+    def test_notice_when_no_signal_in_view(self):
+        full = mk(U + [118] * 6 + [132] + [133] * 80)
+        view = full.tail(30)                                            # B1 在畫面之外
+        tr, note = G.chart_markers(self._go(), full, view)
+        self.assertEqual(tr, []); self.assertIn("沒有觸發", note)
+
+    def test_notice_when_insufficient_data(self):
+        full = mk(U[:40]); tr, note = G.chart_markers(self._go(), full, full)
+        self.assertEqual(tr, []); self.assertIn("資料不足", note)
+
+    def test_real_render_kline_chart_source_draws_markers(self):
+        """抽出 dashangdao.py 內真正的 render_kline_chart 原始碼，用 AppTest 執行（見 granville_ui_check.py）；
+        資料為合成 K 線（單元測試用），真實行情版本見交付的 UI 截圖與 markers json。"""
+        import tempfile
+        import granville_ui_check as C
+        with tempfile.TemporaryDirectory() as td:
+            full = mk(U + [118] * 6 + [132] + [133] * 20)
+            csvp = td + "/x.csv"
+            full.rename(columns=str.lower).rename_axis("date").reset_index().to_csv(csvp, index=False)
+            info = C.main(csvp, "TST", td)
+            self.assertEqual(info["exceptions"], [])
+            self.assertTrue(any("葛蘭碧" in c for c in info["checkboxes"]))
+            import json
+            j = json.load(open(td + "/markers_TST.json", encoding="utf-8"))
+            self.assertEqual(j["index_type"], "DatetimeIndex")
+            self.assertTrue(any(m["codes"] == "B1" for m in j["markers"]))
+
+
 class TestCmd2WordingUnchanged(unittest.TestCase):
     def test_cmd2_logic_and_text(self):
         import warroom_core as W
