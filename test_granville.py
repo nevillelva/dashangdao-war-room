@@ -85,7 +85,8 @@ class TestEightRules(unittest.TestCase):
         dn = last_codes(mk(dn_prefix))
         self.assertIn("B4", up)
         self.assertIn("B4", dn)
-        src = open("granville.py", encoding="utf-8").read()
+        with open("granville.py", encoding="utf-8") as fh:
+            src = fh.read()
         self.assertNotIn("rsi", src.lower())
         self.assertNotIn("ma60_rising", src)
 
@@ -286,7 +287,8 @@ class TestChartDatetimeIndexIntegration(unittest.TestCase):
             self.assertEqual(info["exceptions"], [])
             self.assertTrue(any("葛蘭碧" in c for c in info["checkboxes"]))
             import json
-            j = json.load(open(td + "/markers_TST.json", encoding="utf-8"))
+            with open(td + "/markers_TST.json", encoding="utf-8") as fh:
+                j = json.load(fh)
             self.assertEqual(j["index_type"], "DatetimeIndex")
             self.assertTrue(any(m["codes"] == "B1" for m in j["markers"]))
 

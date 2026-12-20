@@ -5,7 +5,8 @@
   python3 granville_data_tw_stocker.py <dir>/data <out_dir>      → 每檔 <out_dir>/<代號>.csv ＋ build_report.json
 彙整規則：
   - 只用 manifest 中 frequency=intraday 的檔案；時間轉台北時區取日期；同日 open＝第一根開盤、high＝最高、low＝最低、close＝最後一根收盤、volume＝加總。
-  - 驗證：開高低收需有限且>0、high≥max(open,close)、low≤min(open,close)（違反的日子剔除並計數）；當日第一根K晚於09:30、或最後一根K早於13:20、或成交量為0，視為資料不完整日（剔除並計數，不補造）；冷門股因 5 分K 缺格，日K開盤可能晚於真實開盤，列為限制。
+  - 驗證：開高低收需有限且>0、high≥max(open,close)、low≤min(open,close)（違反的日子剔除並計數）；
+  - R46：輸出多一欄 corp_action（1＝來源當日有現金股利或分割事件，原始價已用於還原；供回測區分企業行動日）；當日第一根K晚於09:30、或最後一根K早於13:20、或成交量為0，視為資料不完整日（剔除並計數，不補造）；冷門股因 5 分K 缺格，日K開盤可能晚於真實開盤，列為限制。
   - 除權息還原：來源每根K有 Dividends／Stock Splits 欄；除息日 d（當日 Dividends>0）以 (前一日收盤−股利)/前一日收盤 為因子、
     Stock Splits（>0 且≠1）以 1/split 為因子，往前連乘，調整除權息日以前的 OHL C；成交量不調整。這是 yfinance 風格的還原，不等同交易所公告參考價。
   - 沒有任何個股外部交叉驗證（此環境擋 TWSE/Yahoo 等來源），這是已知限制。
@@ -60,8 +61,9 @@ def daily_from_intraday(path):
     for c in ("open", "high", "low", "close"):
         d[c] = d[c] * fac
     stats["adjust_events"] = int(((step != 1.0)).sum())
+    d["corp_action"] = ((d["div"] > 0) | ((d["split"] > 0) & (d["split"] != 1.0))).astype(int)
     d = d.reset_index().rename(columns={"day": "date"})
-    return d[["date", "open", "high", "low", "close", "volume"]], stats
+    return d[["date", "open", "high", "low", "close", "volume", "corp_action"]], stats
 
 
 def main(src, out):

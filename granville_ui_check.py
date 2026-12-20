@@ -14,7 +14,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def extract(names, path=os.path.join(HERE, "dashangdao.py")):
-    src = open(path, encoding="utf-8").read()
+    with open(path, encoding="utf-8") as fh:
+        src = fh.read()
     tree = ast.parse(src)
     parts = [ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
     assert len(parts) == len(names), (names, len(parts))
@@ -49,8 +50,9 @@ for t in fig.data:
     if "葛蘭碧" in (t.name or ""):
         for x, y, tx, h in zip(t.x, t.y, t.text, t.hovertext):
             rows.append({{"trace": t.name, "date": x, "y": round(float(y), 2), "codes": tx, "hover": h}})
-json.dump({{"index_type": str(type(hist.index).__name__), "n_traces": len(fig.data), "markers": rows}},
-          open({os.path.join(out, "markers_" + sym + ".json")!r}, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+with open({os.path.join(out, "markers_" + sym + ".json")!r}, "w", encoding="utf-8") as _fh:
+    json.dump({{"index_type": str(type(hist.index).__name__), "n_traces": len(fig.data), "markers": rows}},
+              _fh, ensure_ascii=False, indent=1)
 '''
     at = AppTest.from_string(script, default_timeout=120).run()
     info = {"exceptions": [str(e.value) for e in at.exception], "checkboxes": [c.label for c in at.checkbox],
