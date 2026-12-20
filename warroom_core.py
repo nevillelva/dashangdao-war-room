@@ -9452,7 +9452,7 @@ def evaluate_single_condition(cmd, card, c_sources=None, selected_k_patterns=Non
         return bool(card.get('is_first_red') and c_vol_ratio >= get_threshold('vol_ratio_surge')
                     and card.get('kd_cross_today') and c_k_val is not None and c_k_val > 50 and card.get('uptrend'))
     if "查2." in cmd:
-        # 魚頭慢伏支撐：季線上揚、收在季線上、貼著 MA20（0~5%）、量縮（量比≤1）
+        # 魚頭慢伏支撐（文字見 CMD2_RULE_TEXT）：MA60 上揚；收盤價高於 MA60；價格位於 MA20 上方 0–5%；量比大於 0 且不超過 1
         _n = card.get('near_ma20_pct')
         return bool(card.get('ma60_rising') and c_price > c_ma60 and _n is not None and 0 <= _n <= 5 and 0 < c_vol_ratio <= 1.0)
     if "查3." in cmd:
@@ -9490,6 +9490,9 @@ def evaluate_single_condition(cmd, card, c_sources=None, selected_k_patterns=Non
 
 
 # 【2026-10-17 老闆指示】查指令角色標示（只改顯示，不改指令代碼／勝率對照用的名稱）。依 5 年回測決定，見《查指令新規則回測與最佳方案_20261017》。
+# 【R44】查2 規則文字唯一來源（與 evaluate_single_condition 的查2 分支逐項對應；改規則時必須同步改這裡與該分支）。
+# card['ma60_rising']＝今日 MA60 > 20 個交易日前 MA60；near_ma20_pct＝(收盤/MA20−1)×100；vol_ratio＝量比。
+CMD2_RULE_TEXT = "MA60 上揚；收盤價高於 MA60；價格位於 MA20 上方 0–5%；量比大於 0 且不超過 1"
 CMD_ROLE = {"查2.": "做多主力", "查3.": "做多主力", "查1.": "警示", "查9.": "警示"}   # 查1／查9：5 年回測勝率 48%、樣本外超額為負 → 標「警示」；查7／查8 名稱本身已說明用法，不再加角色
 # 【2026-10-17 五點方案】查5、查10 回測無超額，移出隔夜掃描與手動掃描選單（判斷規則保留，戰卡仍可參考）。
 CMD_RETIRED = ("查5.", "查10.")
@@ -9571,7 +9574,7 @@ def split_long_main(rows):
 # 【2026-10-17 老闆：標註不能只寫查X、要滑過去看得懂】每個查X 的白話說明＋回測數據（數據由頁面從最新 5 年回測報告帶入）。
 CMD_TIP = {
     "查1.": ("⚠️查1追高突擊", "主升段突擊：上升趨勢、KD 當天金叉、第一根攻擊紅K、爆量。屬追高型，勝率低、靠少數大漲撐平均，需停損。", "c1"),
-    "查2.": ("查2拉回守線", "魚頭慢伏：季線上揚、收在季線上、離 MA20 0~5%、量縮（量比≤1）。拉回不破的整理型。", "c2"),
+    "查2.": ("查2拉回守線", "魚頭慢伏：" + CMD2_RULE_TEXT + "。拉回不破的整理型。", "c2"),
     "查3.": ("查3價值轉強", "價值投資與循環：價值分≥60、非地雷股、營收年增率近 3 月比前 3 月改善≥5 個百分點。", "c3"),
     "查4.": ("查4投信買超", "投信作帳：投信當日買超。季底前一個月反而最弱。", "c4"),
     "查5.": ("查5外資買超", "外資買超＋融資減少（已移出選股，只當參考）。", "c5"),

@@ -2099,6 +2099,24 @@ def render_kline_chart(symbol, hist, key_suffix=""):
         fig.add_trace(go.Scatter(x=df.index, y=df[ma], line=dict(color=color, width=1.2),
                                 name=ma), row=1, col=1)
 
+    # 【R44】葛蘭碧八法則標記（B1~B4 買／S1~S4 賣）：只畫日K；訊號用完整歷史 _full 計算（只用當日以前資料），
+    # 再取畫面內的日期畫三角標記。hover 顯示中文名稱、觸發條件與實際數值。資料不足時圖下方提示，不補造。
+    if _resample_rule is None and st.checkbox("顯示葛蘭碧八法則訊號（日K，MA60）", value=True,
+                                              key=f"kline_granville_{symbol}{key_suffix}"):
+        try:
+            import granville as _GV
+            _gv_st = _GV.status(_full)
+            if _gv_st["status"] != "OK":
+                st.caption(f"葛蘭碧訊號：資料不足（{_gv_st['reason']}）")
+            else:
+                _gv_sigs = _GV.detect_signals(_full, start=_full.index[-_n_show].strftime('%Y-%m-%d'))
+                for _tr in _GV.marker_traces(go, _gv_sigs, list(df.index), df):
+                    fig.add_trace(_tr, row=1, col=1)
+                if not _gv_sigs:
+                    st.caption("葛蘭碧訊號：近期畫面內沒有觸發任何一條規則。")
+        except Exception as _gv_e:  # 訊號層失敗不得影響K線圖本體
+            st.caption(f"葛蘭碧訊號暫時無法計算：{type(_gv_e).__name__}")
+
     # 【R79新增】布林通道——上下軌用細虛線，不搶過K線跟均線的視覺焦點，
     # 中軌不重複畫（跟MA20是同一條線，畫兩次沒有意義只會讓圖更亂）。
     fig.add_trace(go.Scatter(x=df.index, y=df['BOLL_UP'], line=dict(color='#888', width=0.9, dash='dot'),
@@ -4638,7 +4656,7 @@ with st.sidebar:
         st.markdown("""<div style="font-size:13px; color:#ffffff; background:#1e1e24; padding:15px; border-radius:8px; margin-top:10px;">
         <b style='color:#f1c40f;'>🛡️ V160 戰情室濾網大公開</b><br>
         <b style='color:#00d2ff;'>查1.</b> 首根長紅(今紅昨黑·實體>0.5ATR) + 爆量>=2.0 + KDJ金叉<br>
-        <b style='color:#00d2ff;'>查2.</b> 股價站上季線(60MA) + 爆量>=1.2<br>
+        <b style='color:#00d2ff;'>查2.</b> MA60 上揚；收盤價高於 MA60；價格位於 MA20 上方 0–5%；量比大於 0 且不超過 1<br>
         <b style='color:#00d2ff;'>查3.</b> 價值分數>=60 + 無基本面地雷<br>
         <b style='color:#00d2ff;'>查4.</b> 投信單日買超>0<br>
         <b style='color:#00d2ff;'>查5.</b> 外資買超 + 融資減少(未同步融資者視為通過)<br>
@@ -6232,7 +6250,7 @@ if SUPABASE_CONN is not None:
             with st.expander(f"🎯 做多主力：查3∧查2（{len(_grp['main'])}檔）",
                              expanded=True):
                 if _grp['main']:
-                    pass  # 查3＝價值≥60＋非地雷＋營收循環回升；查2＝季線上揚＋貼MA20＋量縮；其他查X 以標籤顯示（滑過看說明與回測）
+                    pass  # 查3＝價值≥60＋非地雷＋營收循環回升；查2＝MA60 上揚；收盤價高於 MA60；價格位於 MA20 上方 0–5%；量比大於 0 且不超過 1；其他查X 以標籤顯示（滑過看說明與回測）
                     _render_scan_row_table(_grp['main'], "os_main", show_condition_cols=False)
                 else:
                     st.caption("今晚沒有同時符合查3與查2的股票；可看下方「只符合其一」（回測效果較弱）。")
@@ -8571,6 +8589,12 @@ if nav_section == "策略回測":
                     value=",".join(bt_default_pool) if bt_default_pool else "2330,2303,2317",
                     key="bt_stock_input"
                 )
+                try:  # 【R44】葛蘭碧八法則訊號查詢（含 B4 負乖離反彈）
+                    import granville_ui as _gvu
+                    _gvu.render_granville_scan(st, [x.strip() for x in bt_stock_input.split(",") if x.strip()],
+                                               get_real_stock_data_yfinance, TW_STOCK_NAMES)
+                except Exception as _gv_ui_e:
+                    st.caption(f"葛蘭碧查詢面板暫時無法載入：{type(_gv_ui_e).__name__}")
                 bt_c1, bt_c2, bt_c3 = st.columns(3)
                 bt_years = bt_c1.slider("回測年數", 1, 5, 2, key="bt_years")
                 bt_atr_mults_raw = bt_c2.text_input("ATR倍數(可多組,逗號分隔)", value="0.5,1.0,1.5",
