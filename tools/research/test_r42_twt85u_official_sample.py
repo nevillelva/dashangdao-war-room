@@ -330,17 +330,71 @@ class R42_08_LivePath403FailClosed(Base):
         for q, (b, mt) in snap.items():
             self.assertEqual(_rb(q), b); self.assertEqual(os.stat(q).st_mtime_ns, mt)
 
-    @unittest.expectedFailure
     def test_offline_import_raw_is_not_reported_as_live_success(self):
-        """發現（R42，未修程式）：同一 out 目錄、同一快照日，先 import-official 再跑 live，
-        run_source 會經 load_valid_raw resume 匯入的 raw（url/params 相同、validated=True），
-        不發任何 HTTP 請求就把來源標為 SUCCESS。期望：離線匯入的 raw 不應被 live 路徑當作 live 結果。
-        目前行為與期望不符，故標 expectedFailure；修正需改主程式，留待決策。"""
-        code0, _r = T.import_official(SID, FX_TWT, self.out, expected_sha256=SHA_TWT, clock=clock_1219)
-        self.assertEqual(code0, 0)
+        """R43 修補：同一 out 目錄先 import-official 再 live，離線 raw 不得被 live resume；必須真的送 HTTP。"""
+        code0, imp = T.import_official(SID, FX_TWT, self.out, expected_sha256=SHA_TWT, clock=clock_1219)
+        self.assertEqual(code0, 0); self.assertEqual(imp["rows"], 9)
+        rawp = os.path.join(self.out, "raw", SID, KEY + ".raw"); metap = os.path.join(self.out, "raw", SID, KEY + ".meta.json")
+        p = self.staging(STG)
+        snap = {q: (_rb(q), os.stat(q).st_mtime_ns) for q in (rawp, metap, p, p + ".meta.json")}
         code, rep, f = self.run_t(blocked_403, [SID], retries=0)  # today=2026-12-19，與匯入鍵相同
-        self.assertTrue(any("TWT85U" in p for p, _q in self.srv.hits))
+        self.assertTrue(any("TWT85U" in q for q, _x in self.srv.hits))  # HTTP 確實被呼叫
         self.assertEqual(rep["source_results"][SID], "SOURCE_BLOCKED")
+        sr = rep["source_runs"][SID]
+        self.assertEqual((sr["status"], sr["keys_data"], sr["keys_resumed"]), ("SOURCE_BLOCKED", [], []))
+        g = rep["groups"]["altered_trading_events"]
+        self.assertEqual(g["sources"][SID]["rows_parsed"], 0); self.assertEqual(g["rows_seen"], 0)
+        self.assertEqual(code, T.EXIT["SOURCE_BLOCKED"])
+        for q, (b, mt) in snap.items():  # offline raw/meta 與既有 staging 位元組、mtime 皆不變
+            self.assertEqual(_rb(q), b, q); self.assertEqual(os.stat(q).st_mtime_ns, mt, q)
+        self.assertEqual(_rj(metap)["retrieved_via"], "offline-import")
+
+
+class R43_01_CacheProvenance(Base):
+    def setUp(self):
+        super().setUp()
+        self.src = T.SOURCES[SID]
+        T.import_official(SID, FX_TWT, self.out, expected_sha256=SHA_TWT, clock=clock_1219)
+
+    def test_live_resume_requires_http_provenance(self):
+        self.assertIsNone(T.load_valid_raw(self.out, self.src, KEY, {}, require_via="http"))
+        self.assertIsNotNone(T.load_valid_raw(self.out, self.src, KEY, {}, require_via="offline-import"))
+        self.assertIsNotNone(T.load_valid_raw(self.out, self.src, KEY, {}))  # 預設（build_group／import 報告）仍可讀
+
+    def test_import_report_and_staging_unchanged_by_design(self):
+        rows = read_csv(self.staging(STG))
+        self.assertEqual([r["symbol"] for r in rows], EXPECT_ORDER)
+        self.assertEqual({r["complete"] for r in rows}, {"false"}); self.assertEqual({r["is_pit"] for r in rows}, {"false"})
+        self.assertEqual(_rj(os.path.join(self.out, "import_report_%s.json" % SID))["rows"], 9)
+
+    def test_legacy_meta_without_retrieved_via_treated_as_http(self):
+        metap = os.path.join(self.out, "raw", SID, KEY + ".meta.json"); m = _rj(metap); del m["retrieved_via"]
+        _wb(metap, jb(m))
+        self.assertIsNotNone(T.load_valid_raw(self.out, self.src, KEY, {}, require_via="http"))
+
+    def test_http_cache_still_resumes_without_request(self):
+        shutil.rmtree(os.path.join(self.out, "raw"))
+        def ok(p, q): return 200, _rb(FX_TWT), 0
+        self.run_t(ok, [SID], retries=0)
+        n = len(self.srv.hits); self.assertGreaterEqual(n, 1)
+        self.assertEqual(_rj(os.path.join(self.out, "raw", SID, KEY + ".meta.json"))["retrieved_via"], "http")
+        code, rep, f = self.run_t(ok, [SID], retries=0, srv=self.srv)
+        self.assertEqual(len(self.srv.hits), n)  # 同為 http 的快取仍 resume
+        self.assertEqual(rep["source_runs"][SID]["keys_resumed"], [KEY]); self.assertEqual(rep["source_results"][SID], "SUCCESS")
+
+    def test_live_success_after_import_is_labelled_http(self):
+        def ok(p, q): return 200, _rb(FX_TWT), 0
+        code, rep, f = self.run_t(ok, [SID], retries=0)
+        self.assertGreaterEqual(len(self.srv.hits), 1)  # 沒有走離線快取
+        self.assertEqual(rep["source_runs"][SID]["keys_resumed"], [])
+        self.assertEqual(_rj(os.path.join(self.out, "raw", SID, KEY + ".meta.json"))["retrieved_via"], "http")
+
+    def test_other_http_errors_after_import_also_not_success(self):
+        for beh in (lambda p, q: (500, b"", 0), lambda p, q: (200, b"<html>x</html>", 0, "text/html")):
+            code, rep, f = self.run_t(beh, [SID], retries=0)
+            self.assertNotEqual(rep["source_results"][SID], "SUCCESS")
+            self.assertEqual(rep["source_runs"][SID]["keys_data"], [])
+            self.assertGreaterEqual(len(self.srv.hits), 1)
 
 
 if __name__ == "__main__":

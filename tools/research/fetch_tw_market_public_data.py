@@ -683,8 +683,10 @@ def _raw_paths(out_dir, sid, key):
     return base + ".raw", base + ".meta.json"
 
 
-def load_valid_raw(out_dir, src: Source, key, params: Optional[dict] = None):
-    """只在 meta.validated、SHA-256 相符、映射版本相符，且 url/params 與目前請求一致時才可 resume；否則回傳 None（重抓）。"""
+def load_valid_raw(out_dir, src: Source, key, params: Optional[dict] = None, require_via: Optional[str] = None):
+    """只在 meta.validated、SHA-256 相符、映射版本相符，且 url/params 與目前請求一致時才可 resume；否則回傳 None（重抓）。
+    require_via（R43）：指定時，meta.retrieved_via 必須相符（缺欄位視為 "http"，R40/R41 之前的 raw 皆由 live HTTP 取得）。
+    live resume 一律要求 "http"；離線匯入的 raw 僅供 import-official／build_group 讀取，不得被當成 live 結果。"""
     rp, mp = _raw_paths(out_dir, src.id, key)
     try:
         with open(mp, encoding="utf-8") as fm:
@@ -696,6 +698,8 @@ def load_valid_raw(out_dir, src: Source, key, params: Optional[dict] = None):
     if not meta.get("validated") or meta.get("sha256") != sha256_bytes(body) or meta.get("mapping_version") != MAPPING_VERSION:
         return None
     if params is not None and (meta.get("params") != params or meta.get("url") != src.url):
+        return None
+    if require_via is not None and meta.get("retrieved_via", "http") != require_via:
         return None
     return meta, body
 
@@ -729,7 +733,7 @@ def run_source(src: Source, keys: List[str], f: Fetcher, out_dir: str) -> Source
         return r
     for i, key in enumerate(keys):
         params = src.params_fn(key)
-        cached = load_valid_raw(out_dir, src, key, params)
+        cached = load_valid_raw(out_dir, src, key, params, require_via="http")  # R43：offline-import 的 raw 不得當 live 快取
         if cached:
             (r.keys_data if cached[0]["outcome"] == "DATA" else r.keys_no_data).append(key)
             r.keys_resumed.append(key)
