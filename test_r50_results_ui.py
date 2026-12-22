@@ -167,6 +167,18 @@ class TestWiringAndRunner(unittest.TestCase):
         for name in ("mirror_events_source.json", "jump_research.csv", "jumps.csv", "citations_2330.csv"):
             self.assertIn(name, str(c.exception))
 
+    def test_runner_requires_saved_mirror_evidence_without_mirror_dir(self):
+        import run_r50
+        d = tempfile.mkdtemp()
+        with self.assertRaises(SystemExit) as c:
+            run_r50.place_evidence(d, os.path.join(d, "out"), os.path.join(d, "none.json"))
+        self.assertIn("mirror_evidence_a.json", str(c.exception))
+        src = os.path.join(d, "mirror_evidence_a.json")
+        with open(src, "w") as fh:
+            fh.write("{}")
+        run_r50.place_evidence(d, os.path.join(d, "out"), src)
+        self.assertTrue(os.path.isfile(os.path.join(d, "out", "actions", "mirror_evidence_a.json")))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -112,7 +112,20 @@ def same_as_given(r49, work):
     return out
 
 
-def run(data, r49, r47, out, compare=None, skip_tests=False, protocol=None):
+def place_evidence(data, out, evidence):
+    """沒有鏡像目錄時，restore_r50 需要已保存的鏡像子集：列為明示輸入並複製到 out。回傳雜湊或 None。"""
+    if os.path.isdir(os.path.join(data, "universe", "cache", "TWSE-daily", "data")):
+        return None
+    if not evidence or not os.path.isfile(evidence):
+        raise SystemExit(f"缺少必要輸入，停止：mirror_evidence_a.json（{evidence}；用 --evidence 指定）")
+    target = os.path.join(out, "actions", "mirror_evidence_a.json")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if os.path.abspath(evidence) != os.path.abspath(target):
+        shutil.copyfile(evidence, target)
+    return sha(target)
+
+
+def run(data, r49, r47, out, compare=None, skip_tests=False, protocol=None, evidence=None):
     data, r49, r47, out = map(os.path.abspath, (data, r49, r47, out))
     inputs = manifest_inputs(data, r49, r47)
     target = os.path.join(out, "R50_PROTOCOL.md")
@@ -123,6 +136,9 @@ def run(data, r49, r47, out, compare=None, skip_tests=False, protocol=None):
     if protocol != target:
         shutil.copyfile(protocol, target)
     inputs["protocol/R50_PROTOCOL.md"] = sha(target)
+    got = place_evidence(data, out, evidence or os.path.join(os.path.dirname(protocol), "actions", "mirror_evidence_a.json"))
+    if got:
+        inputs["actions/mirror_evidence_a.json"] = got
     work, log = os.path.join(out, "work", "r49"), os.path.join(out, "work", "logs")
     if os.path.abspath(work) == r49:
         raise SystemExit("--out 與 --r49 衝突")
@@ -167,7 +183,8 @@ if __name__ == "__main__":
         ap.add_argument(flag, default=os.environ.get(env, os.path.join(HERE, "..", rel)))
     ap.add_argument("--compare")
     ap.add_argument("--protocol", help="R50_PROTOCOL.md（預設 <out>/R50_PROTOCOL.md）")
+    ap.add_argument("--evidence", help="mirror_evidence_a.json（預設 <protocol 目錄>/actions/）")
     ap.add_argument("--skip-tests", action="store_true")
     a = ap.parse_args()
-    m = run(a.data, a.r49, a.r47, a.out, a.compare, a.skip_tests, a.protocol)
+    m = run(a.data, a.r49, a.r47, a.out, a.compare, a.skip_tests, a.protocol, a.evidence)
     print(json.dumps({k: m[k] for k in ("r49_rebuild_vs_given", "tests", "compare") if k in m}, ensure_ascii=False, indent=1))
