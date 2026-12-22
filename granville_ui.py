@@ -40,6 +40,12 @@ def render_granville_scan(st, symbols, fetch_hist, names=None):
                              hide_index=True, width="stretch")
             if r["missing"]:
                 st.caption("資料不足：" + "；".join(f"{m['symbol']}" for m in r["missing"]))
+        # 【R50】研究收尾：R49 vs R50 差異（唯讀；讀不到就顯示「尚無實測資料」）
+        try:
+            import r50_results_ui as R50
+            R50.render_r50(st)
+        except Exception as e:
+            st.caption(f"R50 研究收尾暫時無法載入：{type(e).__name__}")
         # 【R48】候選研究：實測回測結果（唯讀，不影響正式策略與風控；讀不到就顯示「尚無實測資料」）
         try:
             import granville_results_ui as GR
