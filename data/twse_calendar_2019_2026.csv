@@ -1,0 +1,143 @@
+date,kind,symbol,reason,evidence_type,source_url
+2019-01-01,market_closed,,元旦,國定假日表（間接推定休市）,https://www.wantgoo.com/blog/43720/post/728
+2019-01-31,market_closed,,農曆春節（台股封關1/30、開紅盤2/11）,休市公告（財經媒體或期交所轉述）,https://newtalk.tw/news/view/2019-02-11/205391 | https://www.wantgoo.com/blog/43720/post/728
+2019-02-01,market_closed,,農曆春節（台股封關1/30、開紅盤2/11）,休市公告（財經媒體或期交所轉述）,https://newtalk.tw/news/view/2019-02-11/205391 | https://www.wantgoo.com/blog/43720/post/728
+2019-02-04,market_closed,,農曆春節（台股封關1/30、開紅盤2/11）,休市公告（財經媒體或期交所轉述）,https://newtalk.tw/news/view/2019-02-11/205391 | https://www.wantgoo.com/blog/43720/post/728
+2019-02-05,market_closed,,農曆春節（台股封關1/30、開紅盤2/11）,休市公告（財經媒體或期交所轉述）,https://newtalk.tw/news/view/2019-02-11/205391 | https://www.wantgoo.com/blog/43720/post/728
+2019-02-06,market_closed,,農曆春節（台股封關1/30、開紅盤2/11）,休市公告（財經媒體或期交所轉述）,https://newtalk.tw/news/view/2019-02-11/205391 | https://www.wantgoo.com/blog/43720/post/728
+2019-02-07,market_closed,,農曆春節（台股封關1/30、開紅盤2/11）,休市公告（財經媒體或期交所轉述）,https://newtalk.tw/news/view/2019-02-11/205391 | https://www.wantgoo.com/blog/43720/post/728
+2019-02-08,market_closed,,農曆春節（台股封關1/30、開紅盤2/11）,休市公告（財經媒體或期交所轉述）,https://newtalk.tw/news/view/2019-02-11/205391 | https://www.wantgoo.com/blog/43720/post/728
+2019-02-28,market_closed,,和平紀念日（休市2日）,休市公告（財經媒體或期交所轉述）,https://finance.ettoday.net/news/1378428 | https://www.wantgoo.com/blog/43720/post/728
+2019-03-01,market_closed,,和平紀念日（休市2日）,休市公告（財經媒體或期交所轉述）,https://finance.ettoday.net/news/1378428 | https://www.wantgoo.com/blog/43720/post/728
+2019-04-04,market_closed,,兒童節及清明節（休假）,國定假日表（間接推定休市）,https://www.wantgoo.com/blog/43720/post/728
+2019-04-05,market_closed,,兒童節及清明節（休假）,國定假日表（間接推定休市）,https://www.wantgoo.com/blog/43720/post/728
+2019-05-01,market_closed,,勞動節（列於台灣段）,國定假日表（間接推定休市）,https://www.wantgoo.com/blog/43720/post/749
+2019-06-07,market_closed,,端午節,國定假日表（間接推定休市）,https://www.wantgoo.com/blog/43720/post/728
+2019-08-09,market_closed,,利奇馬颱風,中央社轉述證交所公告,https://www.cna.com.tw/news/afe/201908080362.aspx
+2019-09-13,market_closed,,中秋節,國定假日表（間接推定休市）,https://www.wantgoo.com/blog/43720/post/728
+2019-09-30,market_closed,,米塔颱風,中央社轉述證交所公告,https://www.cna.com.tw/news/afe/201909290209.aspx
+2019-10-10,market_closed,,國慶日,國定假日表（間接推定休市）,https://www.wantgoo.com/blog/43720/post/728
+2019-10-11,market_closed,,國慶日,國定假日表（間接推定休市）,https://www.wantgoo.com/blog/43720/post/728
+2020-01-01,market_closed,,開國紀念日,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-01-21,market_closed,,農曆春節（1/20後封關，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-01-22,market_closed,,農曆春節（1/20後封關，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-01-23,market_closed,,農曆春節（1/20後封關，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-01-24,market_closed,,農曆春節（1/20後封關，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-01-27,market_closed,,農曆春節（1/20後封關，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-01-28,market_closed,,農曆春節（1/20後封關，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-01-29,market_closed,,農曆春節（1/20後封關，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-02-28,market_closed,,和平紀念日,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-04-02,market_closed,,兒童節及民族掃墓節,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-04-03,market_closed,,兒童節及民族掃墓節,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-05-01,market_closed,,勞動節,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-06-25,market_closed,,端午節,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-06-26,market_closed,,端午節,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-10-01,market_closed,,中秋節,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-10-02,market_closed,,中秋節,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2020-10-09,market_closed,,國慶日補假,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=178783
+2021-01-01,market_closed,,開國紀念日,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352
+2021-02-08,market_closed,,農曆春節（封關2/5，開紅盤2/17）,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352 | https://www.mirrormedia.mg/story/20210205fin004
+2021-02-09,market_closed,,農曆春節（封關2/5，開紅盤2/17）,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352 | https://www.mirrormedia.mg/story/20210205fin004
+2021-02-10,market_closed,,農曆春節（封關2/5，開紅盤2/17）,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352 | https://www.mirrormedia.mg/story/20210205fin004
+2021-02-11,market_closed,,農曆春節（封關2/5，開紅盤2/17）,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352 | https://www.mirrormedia.mg/story/20210205fin004
+2021-02-12,market_closed,,農曆春節（封關2/5，開紅盤2/17）,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352 | https://www.mirrormedia.mg/story/20210205fin004
+2021-02-15,market_closed,,農曆春節（封關2/5，開紅盤2/17）,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352 | https://www.mirrormedia.mg/story/20210205fin004
+2021-02-16,market_closed,,農曆春節（封關2/5，開紅盤2/17）,休市公告（財經媒體或期交所轉述）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352 | https://www.mirrormedia.mg/story/20210205fin004
+2021-03-01,market_closed,,和平紀念日補假,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352
+2021-04-02,market_closed,,清明節及兒童節,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352
+2021-04-05,market_closed,,清明節及兒童節,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352
+2021-04-30,market_closed,,勞動節補假（5/1 遇週六）,市場開休市日期表（使用者提供，發布單位待確認）,使用者提供之110年市場開休市日期表圖
+2021-06-14,market_closed,,端午節,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352
+2021-09-20,market_closed,,中秋節（含調整放假）,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352
+2021-09-21,market_closed,,中秋節（含調整放假）,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352
+2021-10-11,market_closed,,國慶日,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=239352
+2021-12-31,market_closed,,開國紀念日補假（2022元旦起休市12/31–1/2）,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2022-01-27,market_closed,,農曆春節（封關1/26，開紅盤2/7）,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2022-01-28,market_closed,,農曆春節（封關1/26，開紅盤2/7）,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2022-01-31,market_closed,,農曆春節（封關1/26，開紅盤2/7）,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2022-02-01,market_closed,,農曆春節（封關1/26，開紅盤2/7）,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2022-02-02,market_closed,,農曆春節（封關1/26，開紅盤2/7）,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2022-02-03,market_closed,,農曆春節（封關1/26，開紅盤2/7）,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2022-02-04,market_closed,,農曆春節（封關1/26，開紅盤2/7）,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2022-02-28,market_closed,,和平紀念日,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2022-04-04,market_closed,,兒童節及民族掃墓節,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2022-04-05,market_closed,,兒童節及民族掃墓節,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2022-05-02,market_closed,,勞動節補假,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2022-06-03,market_closed,,端午節,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2022-09-09,market_closed,,中秋節,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2022-10-10,market_closed,,國慶日,國定假日表（間接推定休市）,https://www.cmoney.tw/notes/note-detail.aspx?nid=351738
+2023-01-02,market_closed,,開國紀念日補假,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/28994
+2023-01-18,market_closed,,農曆春節（休市12天，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/28994 | https://finance.technews.tw/2023/01/29/tsmc-adr-go-high/
+2023-01-19,market_closed,,農曆春節（休市12天，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/28994 | https://finance.technews.tw/2023/01/29/tsmc-adr-go-high/
+2023-01-20,market_closed,,農曆春節（休市12天，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/28994 | https://finance.technews.tw/2023/01/29/tsmc-adr-go-high/
+2023-01-23,market_closed,,農曆春節（休市12天，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/28994 | https://finance.technews.tw/2023/01/29/tsmc-adr-go-high/
+2023-01-24,market_closed,,農曆春節（休市12天，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/28994 | https://finance.technews.tw/2023/01/29/tsmc-adr-go-high/
+2023-01-25,market_closed,,農曆春節（休市12天，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/28994 | https://finance.technews.tw/2023/01/29/tsmc-adr-go-high/
+2023-01-26,market_closed,,農曆春節（休市12天，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/28994 | https://finance.technews.tw/2023/01/29/tsmc-adr-go-high/
+2023-01-27,market_closed,,農曆春節（休市12天，1/30開紅盤）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/28994 | https://finance.technews.tw/2023/01/29/tsmc-adr-go-high/
+2023-02-27,market_closed,,和平紀念日（台灣休市2日）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/33505
+2023-02-28,market_closed,,和平紀念日（台灣休市2日）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/33505
+2023-04-03,market_closed,,兒童節及清明節（集中市場休市3日）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/35990
+2023-04-04,market_closed,,兒童節及清明節（集中市場休市3日）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/35990
+2023-04-05,market_closed,,兒童節及清明節（集中市場休市3日）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/35990
+2023-05-01,market_closed,,勞動節（證券集中交易市場休市1日）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/38044
+2023-06-22,market_closed,,端午節（期交所配合休市2日）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/42051
+2023-06-23,market_closed,,端午節（期交所配合休市2日）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/42051
+2023-08-03,market_closed,,卡努颱風,證交所新聞稿,https://investoredu.twse.com.tw/Mobile_pages/../FileSystem/FileUpload/be0109d1-76a0-4412-a00d-58a88c6e1714.pdf
+2023-09-29,market_closed,,中秋節補假（休市1日）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/52236
+2023-10-09,market_closed,,國慶日（休市2日）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/53237
+2023-10-10,market_closed,,國慶日（休市2日）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/53237
+2024-01-01,market_closed,,開國紀念日,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-02-06,market_closed,,農曆春節（期交所2/6–2/7休市；春節2/8–2/14）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-02-07,market_closed,,農曆春節（期交所2/6–2/7休市；春節2/8–2/14）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-02-08,market_closed,,農曆春節（期交所2/6–2/7休市；春節2/8–2/14）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-02-09,market_closed,,農曆春節（期交所2/6–2/7休市；春節2/8–2/14）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-02-12,market_closed,,農曆春節（期交所2/6–2/7休市；春節2/8–2/14）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-02-13,market_closed,,農曆春節（期交所2/6–2/7休市；春節2/8–2/14）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-02-14,market_closed,,農曆春節（期交所2/6–2/7休市；春節2/8–2/14）,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-02-28,market_closed,,和平紀念日,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-04-04,market_closed,,兒童節及清明節,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-04-05,market_closed,,兒童節及清明節,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-05-01,market_closed,,勞動節,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-06-10,market_closed,,端午節,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-07-24,market_closed,,颱風 Gaemi（臨時停市）,颱風臨時停市（非曆定休市）,https://www.bloomberg.com/news/articles/2024-07-24/taiwan-s-exchange-will-stay-closed-a-second-day-due-to-typhoon
+2024-07-25,market_closed,,颱風 Gaemi（臨時停市）,颱風臨時停市（非曆定休市）,https://www.bloomberg.com/news/articles/2024-07-24/taiwan-s-exchange-will-stay-closed-a-second-day-due-to-typhoon
+2024-09-17,market_closed,,中秋節,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-10-02,market_closed,,颱風 Krathon（臨時停市；10/2由「第二日停市」推得）,颱風臨時停市（非曆定休市）,https://rfa.org/english/news/china/taiwan-typhoon-tsmc-10032024002804.html
+2024-10-03,market_closed,,颱風 Krathon（臨時停市；10/2由「第二日停市」推得）,颱風臨時停市（非曆定休市）,https://rfa.org/english/news/china/taiwan-typhoon-tsmc-10032024002804.html
+2024-10-10,market_closed,,國慶日,休市公告（財經媒體或期交所轉述）,https://hao.cnyes.com/post/68209
+2024-10-31,market_closed,,颱風 Kong-Rey（預告停市；日期由「週四」推得）,颱風臨時停市（非曆定休市）,https://amp.claimsjournal.com/news/national/2024/10/30/327153.htm
+2025-01-01,market_closed,,開國紀念日,休市公告（財經媒體或期交所轉述）,https://www.businessweekly.com.tw/business/blog/3017313
+2025-01-23,market_closed,,農曆春節（休市1/23–2/2，11日）,休市公告（財經媒體或期交所轉述）,https://www.bnext.com.tw/article/81398/taiwan-stocks-calendar | https://www.businessweekly.com.tw/business/blog/3017313
+2025-01-24,market_closed,,農曆春節（休市1/23–2/2，11日）,休市公告（財經媒體或期交所轉述）,https://www.bnext.com.tw/article/81398/taiwan-stocks-calendar | https://www.businessweekly.com.tw/business/blog/3017313
+2025-01-27,market_closed,,農曆春節（休市1/23–2/2，11日）,休市公告（財經媒體或期交所轉述）,https://www.bnext.com.tw/article/81398/taiwan-stocks-calendar | https://www.businessweekly.com.tw/business/blog/3017313
+2025-01-28,market_closed,,農曆春節（休市1/23–2/2，11日）,休市公告（財經媒體或期交所轉述）,https://www.bnext.com.tw/article/81398/taiwan-stocks-calendar | https://www.businessweekly.com.tw/business/blog/3017313
+2025-01-29,market_closed,,農曆春節（休市1/23–2/2，11日）,休市公告（財經媒體或期交所轉述）,https://www.bnext.com.tw/article/81398/taiwan-stocks-calendar | https://www.businessweekly.com.tw/business/blog/3017313
+2025-01-30,market_closed,,農曆春節（休市1/23–2/2，11日）,休市公告（財經媒體或期交所轉述）,https://www.bnext.com.tw/article/81398/taiwan-stocks-calendar | https://www.businessweekly.com.tw/business/blog/3017313
+2025-01-31,market_closed,,農曆春節（休市1/23–2/2，11日）,休市公告（財經媒體或期交所轉述）,https://www.bnext.com.tw/article/81398/taiwan-stocks-calendar | https://www.businessweekly.com.tw/business/blog/3017313
+2025-02-28,market_closed,,和平紀念日,休市公告（財經媒體或期交所轉述）,https://www.bnext.com.tw/article/81398/taiwan-stocks-calendar | https://www.businessweekly.com.tw/business/blog/3017313
+2025-04-03,market_closed,,兒童節及民族掃墓節,休市公告（財經媒體或期交所轉述）,https://www.bnext.com.tw/article/81398/taiwan-stocks-calendar | https://www.businessweekly.com.tw/business/blog/3017313
+2025-04-04,market_closed,,兒童節及民族掃墓節,休市公告（財經媒體或期交所轉述）,https://www.bnext.com.tw/article/81398/taiwan-stocks-calendar | https://www.businessweekly.com.tw/business/blog/3017313
+2025-05-01,market_closed,,勞動節,休市公告（財經媒體或期交所轉述）,https://www.businessweekly.com.tw/business/blog/3017313
+2025-05-30,market_closed,,端午節補假,休市公告（財經媒體或期交所轉述）,https://www.businessweekly.com.tw/business/blog/3017313
+2025-06-11,symbol_halt,0050,分割暫停交易（停止在市場買賣，6/18 恢復）,停止交易（分割，非休市）,https://wantrich.chinatimes.com/news/20250515900147-420101 | https://finance.technews.tw/2025/06/10/one-split-into-four/
+2025-06-12,symbol_halt,0050,分割暫停交易（停止在市場買賣，6/18 恢復）,停止交易（分割，非休市）,https://wantrich.chinatimes.com/news/20250515900147-420101 | https://finance.technews.tw/2025/06/10/one-split-into-four/
+2025-06-13,symbol_halt,0050,分割暫停交易（停止在市場買賣，6/18 恢復）,停止交易（分割，非休市）,https://wantrich.chinatimes.com/news/20250515900147-420101 | https://finance.technews.tw/2025/06/10/one-split-into-four/
+2025-06-16,symbol_halt,0050,分割暫停交易（停止在市場買賣，6/18 恢復）,停止交易（分割，非休市）,https://wantrich.chinatimes.com/news/20250515900147-420101 | https://finance.technews.tw/2025/06/10/one-split-into-four/
+2025-06-17,symbol_halt,0050,分割暫停交易（停止在市場買賣，6/18 恢復）,停止交易（分割，非休市）,https://wantrich.chinatimes.com/news/20250515900147-420101 | https://finance.technews.tw/2025/06/10/one-split-into-four/
+2025-09-29,market_closed,,教師節補假,國定假日表（間接推定休市）,https://www.businesstoday.com.tw/article/category/183030/post/202509230001/
+2025-10-06,market_closed,,中秋節,休市公告（財經媒體或期交所轉述）,https://www.bnext.com.tw/article/81398/taiwan-stocks-calendar | https://www.businessweekly.com.tw/business/blog/3017313
+2025-10-10,market_closed,,國慶日,休市公告（財經媒體或期交所轉述）,https://www.businessweekly.com.tw/business/blog/3017313
+2025-10-24,market_closed,,臺灣光復節補假,國定假日表（間接推定休市）,https://www.businesstoday.com.tw/article/category/183030/post/202509230001/
+2025-12-25,market_closed,,行憲紀念日,國定假日表（間接推定休市）,https://www.businesstoday.com.tw/article/category/183030/post/202509230001/
+2026-01-01,market_closed,,開國紀念日,休市公告（財經媒體或期交所轉述）,https://money.udn.com/money/amp/story/5607/9104888
+2026-02-12,market_closed,,市場無交易（僅辦理結算交割）,市場無交易（僅結算交割）,https://money.udn.com/money/story/5607/9105340
+2026-02-13,market_closed,,市場無交易（僅辦理結算交割）,市場無交易（僅結算交割）,https://money.udn.com/money/story/5607/9105340
+2026-02-16,market_closed,,農曆春節（休市2/15–2/20）,休市公告（財經媒體或期交所轉述）,https://finance.ettoday.net/news/3058648 | https://money.udn.com/money/amp/story/5607/9104888 | https://money.udn.com/money/story/5607/9105340
+2026-02-17,market_closed,,農曆春節（休市2/15–2/20）,休市公告（財經媒體或期交所轉述）,https://finance.ettoday.net/news/3058648 | https://money.udn.com/money/amp/story/5607/9104888 | https://money.udn.com/money/story/5607/9105340
+2026-02-18,market_closed,,農曆春節（休市2/15–2/20）,休市公告（財經媒體或期交所轉述）,https://finance.ettoday.net/news/3058648 | https://money.udn.com/money/amp/story/5607/9104888 | https://money.udn.com/money/story/5607/9105340
+2026-02-19,market_closed,,農曆春節（休市2/15–2/20）,休市公告（財經媒體或期交所轉述）,https://finance.ettoday.net/news/3058648 | https://money.udn.com/money/amp/story/5607/9104888 | https://money.udn.com/money/story/5607/9105340
+2026-02-20,market_closed,,農曆春節（休市2/15–2/20）,休市公告（財經媒體或期交所轉述）,https://finance.ettoday.net/news/3058648 | https://money.udn.com/money/amp/story/5607/9104888 | https://money.udn.com/money/story/5607/9105340
+2026-02-27,market_closed,,和平紀念日補假,休市公告（財經媒體或期交所轉述）,https://money.udn.com/money/story/5607/9105340
+2026-04-03,market_closed,,兒童節及民族掃墓節（4/3、4/6補假）,休市公告（財經媒體或期交所轉述）,https://money.udn.com/money/amp/story/5607/9104888 | https://money.udn.com/money/story/5607/9105340
+2026-04-06,market_closed,,兒童節及民族掃墓節（4/3、4/6補假）,休市公告（財經媒體或期交所轉述）,https://money.udn.com/money/amp/story/5607/9104888 | https://money.udn.com/money/story/5607/9105340
