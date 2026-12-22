@@ -46,3 +46,9 @@ def render_granville_scan(st, symbols, fetch_hist, names=None):
             GR.render_granville_results(st)
         except Exception as e:
             st.caption(f"葛蘭碧回測結果暫時無法載入：{type(e).__name__}")
+        # 【R49】R48 vs R49 研究比較（唯讀；讀不到就顯示「尚無實測資料」）
+        try:
+            import r49_results_ui as R49
+            R49.render_r49(st)
+        except Exception as e:
+            st.caption(f"R49 研究比較暫時無法載入：{type(e).__name__}")
