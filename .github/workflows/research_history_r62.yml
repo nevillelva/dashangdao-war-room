@@ -1,0 +1,27 @@
+name: Private research history backfill
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths: ['backfill_research_history_r62.py', '.github/workflows/research_history_r62.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  history:
+    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'r61-review-fixes')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests
+      - name: Fetch into private research staging rows
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+        run: python backfill_research_history_r62.py
