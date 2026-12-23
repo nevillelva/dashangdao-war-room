@@ -527,7 +527,7 @@ def to_markdown(r):
 def render(sb, st):
     if st.session_state.get("user_role") != "admin" or sb is None:
         return
-    with st.expander("模擬倉每日檢討"):
+    with st.expander("模擬倉每日檢討", expanded=True):
         when = st.date_input("檢討日", value=(datetime.now(TZ) - timedelta(hours=23)).date(), key="paper_review_day")
         try:
             a = sb.table("system_config").select("config_value").eq("config_key", PREFIX + when.isoformat()).limit(1).execute().data
