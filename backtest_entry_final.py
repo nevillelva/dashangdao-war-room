@@ -62,7 +62,7 @@ def sim_cfg(df, t_idx, tp, sl, hold):
     rows = e[:, None] + K[None, :]
     Hm, Lm, Om, Cm = (h[rows] / E[:, None] - 1, l[rows] / E[:, None] - 1,
                       o[rows] / E[:, None] - 1, c[rows] / E[:, None] - 1)
-    tp_hit, sl_hit = Hm >= tp, Lm <= -sl
+    tp_hit, sl_hit = Hm >= tp - 1e-12, Lm <= -sl + 1e-12
     any_tp, any_sl = tp_hit.any(axis=1), sl_hit.any(axis=1)
     f_tp = np.where(any_tp, tp_hit.argmax(axis=1), hold + 1)
     f_sl = np.where(any_sl, sl_hit.argmax(axis=1), hold + 1)

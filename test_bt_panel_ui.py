@@ -49,6 +49,9 @@ class _C:
 def _lazy_panel(*a, **k):
     return True
 
+def is_admin():
+    return True
+
 SUPABASE_CONN = _C()
 nav_section = "策略回測"
 ''' 

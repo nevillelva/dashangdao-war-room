@@ -139,7 +139,7 @@ def simulate_one(D, si, e, p0, ex, spec):
         for k in range(first, last + 1):
             if not (np.isfinite(H[k]) and np.isfinite(L[k])):
                 continue
-            hit_sl, hit_tp = L[k] <= sl, H[k] >= tp
+            hit_sl, hit_tp = L[k] <= sl + abs(p0)*1e-12, H[k] >= tp - abs(p0)*1e-12
             if hit_sl:                                   # 同日兩者都碰到 → 先算停損（保守）
                 px = O[k] if (k > e and np.isfinite(O[k]) and O[k] <= sl) else sl
                 return k, px, "sl"

@@ -97,7 +97,7 @@ def exit_returns(Hm, Lm, Om, Cm, cost):
     out = np.empty((Hm.shape[0], len(EXITS)), dtype=np.float32)
     for j, (tp, sl, hold) in enumerate(EXITS):
         H, L, O = Hm[:, :hold], Lm[:, :hold], Om[:, :hold]
-        tp_hit, sl_hit = H >= tp, L <= -sl
+        tp_hit, sl_hit = H >= tp - 1e-12, L <= -sl + 1e-12
         any_tp, any_sl = tp_hit.any(axis=1), sl_hit.any(axis=1)
         f_tp = np.where(any_tp, tp_hit.argmax(axis=1), hold + 1)
         f_sl = np.where(any_sl, sl_hit.argmax(axis=1), hold + 1)

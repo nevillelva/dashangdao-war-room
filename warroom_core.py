@@ -8129,18 +8129,19 @@ def fetch_latest_real_eps(symbol, sb, as_of_date=None):
                .eq("symbol", symbol)
                .lte("disclosure_date_est", _as_of)
                .order("quarter_end_date", desc=True)
-               .limit(4).execute())
-        rows = res.data or []
-        rows = [r for r in rows if r.get('eps') is not None]
-        if not rows:
-            return None
-        ttm_eps = sum(float(r['eps']) for r in rows)
-        return {
-            'ttm_eps': round(ttm_eps, 2),
-            'seasons_used': len(rows),
-            'is_ttm_complete': len(rows) >= 4,
-            'latest_single_eps': float(rows[0]['eps']),
-        }
+               .limit(12).execute())
+        rows = []
+        for r in res.data or []:
+            if r.get('eps') is None or not r.get('disclosure_date_est'):
+                continue
+            if int(r['season']) == 4:
+                _, floor = _mops_quarter_dates(int(r['year_roc']), 4)
+                if str(_as_of)[:10] < floor.isoformat():
+                    continue
+            if str(r['disclosure_date_est'])[:10] <= str(_as_of)[:10]:
+                rows.append(r)
+        from mops_eps_basis import ttm_from_rows
+        return ttm_from_rows(rows)
     except Exception as e:
         print(f"[fetch_latest_real_eps-診斷] {symbol} 查詢失敗：{type(e).__name__}: {e}")
         return None
@@ -8565,7 +8566,23 @@ def fetch_finmind_balance_sheet_history(symbol, start_date, end_date, token=""):
     return results
 
 
-def fetch_mops_balance_sheet_batch(market='sii'):
+def _mops_matches_period(row, year_roc, season):
+    """Only unscoped diagnostic calls may omit both period fields."""
+    if year_roc is None and season is None:
+        return True
+    if year_roc is None or season is None or not isinstance(row, dict):
+        return False
+    values = {str(k).lstrip(chr(65279)).strip(): str(v).strip() for k,v in row.items()}
+    y, q = values.get("年度", ""), values.get("季別", "")
+    if not y.isdecimal() or not q.isdecimal() or len(y)>4 or len(q)>2:
+        return False
+    year, quarter = int(y), int(q)
+    if year >= 1912:
+        year -= 1911
+    return 1 <= quarter <= 4 and year == int(year_roc) and quarter == int(season)
+
+
+def fetch_mops_balance_sheet_batch(market='sii', *, year_roc=None, season=None):
     """
     【R98續38新增，總指揮官指示方案C：財報體質P2，先自行上網查證，
     真的沒辦法才透過總指揮官處理】跟fetch_mops_financial_batch()(綜合
@@ -8609,6 +8626,7 @@ def fetch_mops_balance_sheet_batch(market='sii'):
 
     results = {}
     _parsed_industries = 0
+    skipped_period = 0
     for suffix, industry_name in _industry_suffixes.items():
         url = f"https://openapi.twse.com.tw/v1/opendata/t187ap07_L_{suffix}"
         try:
@@ -8638,6 +8656,9 @@ def fetch_mops_balance_sheet_batch(market='sii'):
                 field_col_map[field] = match_col
 
             for row in rows:
+                if not _mops_matches_period(row, year_roc, season):
+                    skipped_period += 1
+                    continue
                 sym = str(row.get(code_col, '')).strip()
                 if not sym or not sym[0].isdigit():
                     continue
@@ -8659,6 +8680,8 @@ def fetch_mops_balance_sheet_batch(market='sii'):
 
     print(f"[TWSE OpenAPI資產負債表-診斷] 完成，成功解析{_parsed_industries}/6個產業別，"
           f"共{len(results)}檔公司。")
+    if skipped_period:
+        print(f"[MOPS] 跳過 {skipped_period} 筆季度不符或缺少年季的快照")
     return results
 
 
@@ -8707,12 +8730,6 @@ def fetch_mops_financial_batch(year_roc=None, season=None, market='sii'):
               f"OpenAPI端點命名規則不同，還沒接)，回傳空結果，不猜測端點。")
         return {}
 
-    if year_roc is not None or season is not None:
-        print(f"[TWSE OpenAPI財報-診斷] 收到year_roc={year_roc}/season={season}，"
-              f"但TWSE OpenAPI只提供「當期最新」快照，無法指定查任意歷史季度"
-              f"(這是改用官方OpenAPI取代被referer-wall擋住的MOPS ajax端點所"
-              f"必須接受的取捨)，這次呼叫仍然只會拿到目前最新一期的資料。")
-
     _industry_suffixes = {
         'ci': '一般業', 'basi': '銀行業', 'bd': '證券期貨業',
         'fh': '金控業', 'ins': '保險業', 'mim': '異業',
@@ -8730,6 +8747,7 @@ def fetch_mops_financial_batch(year_roc=None, season=None, market='sii'):
 
     results = {}
     _parsed_industries = 0
+    skipped_period = 0
     for suffix, industry_name in _industry_suffixes.items():
         url = f"https://openapi.twse.com.tw/v1/opendata/t187ap06_L_{suffix}"
         try:
@@ -8755,6 +8773,9 @@ def fetch_mops_financial_batch(year_roc=None, season=None, market='sii'):
                         field_col_map[field] = c
                         break
             for row in rows:
+                if not _mops_matches_period(row, year_roc, season):
+                    skipped_period += 1
+                    continue
                 sym = str(row.get(code_col, '')).strip()
                 if not sym or not sym[0].isdigit():
                     continue
@@ -8773,6 +8794,8 @@ def fetch_mops_financial_batch(year_roc=None, season=None, market='sii'):
 
     print(f"[TWSE OpenAPI財報-診斷] 共成功解析{_parsed_industries}/6個產業分類，"
           f"取得{len(results)}檔上市公司資料。")
+    if skipped_period:
+        print(f"[MOPS] 跳過 {skipped_period} 筆季度不符或缺少年季的快照")
     return results
 
 
@@ -9260,7 +9283,12 @@ def fetch_mops_history_df(symbol, sb):
         if not rows:
             return None
         df = pd.DataFrame(rows)
-        df['disclosure_date_est'] = pd.to_datetime(df['disclosure_date_est'])
+        df['disclosure_date_est'] = pd.to_datetime(df['disclosure_date_est'], errors='coerce')
+        # Historical imports used Q4 end + 45 days. Preserve later dates and unknowns.
+        q4 = pd.to_numeric(df['season'], errors='coerce').eq(4)
+        floor = pd.to_datetime((pd.to_numeric(df['year_roc'],errors='coerce') + 1912).astype('Int64').astype(str) + '-03-31', errors='coerce')
+        df.loc[q4 & (df['disclosure_date_est'] < floor), 'disclosure_date_est'] = floor
+        df.loc[q4 & floor.isna(), 'disclosure_date_est'] = pd.NaT
         df['quarter_end_date'] = pd.to_datetime(df['quarter_end_date'])
         df = df.dropna(subset=['eps']).sort_values('quarter_end_date').reset_index(drop=True)
         return df if not df.empty else None
@@ -9298,8 +9326,9 @@ def _lookup_point_in_time_ttm_eps(mops_df, signal_date_ts):
         return None, 0
     if eligible.empty:
         return None, 0
-    latest_4 = eligible.sort_values('quarter_end_date').tail(4)
-    return round(float(latest_4['eps'].sum()), 2), len(latest_4)
+    from mops_eps_basis import ttm_from_rows
+    result = ttm_from_rows(eligible.to_dict('records'))
+    return (result['ttm_eps'], result['seasons_used']) if result else (None, 0)
 
 
 def _rev_yoys_asof(rev_hist_df, signal_date_ts, n=6):

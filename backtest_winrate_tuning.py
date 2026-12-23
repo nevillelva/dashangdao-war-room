@@ -106,7 +106,7 @@ def simulate_family(df, t_idx):
     res = {}
     for tp, sl, hold in itertools.product(TP_GRID, SL_GRID, HOLD_GRID):
         H, L, O = Hm[:, :hold], Lm[:, :hold], Om[:, :hold]
-        tp_hit, sl_hit = H >= tp, L <= -sl
+        tp_hit, sl_hit = H >= tp - 1e-12, L <= -sl + 1e-12
         any_tp, any_sl = tp_hit.any(axis=1), sl_hit.any(axis=1)
         f_tp = np.where(any_tp, tp_hit.argmax(axis=1), hold + 1)
         f_sl = np.where(any_sl, sl_hit.argmax(axis=1), hold + 1)

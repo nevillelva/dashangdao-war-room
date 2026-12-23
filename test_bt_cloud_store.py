@@ -101,6 +101,7 @@ def _rows(n, nan_at=None):
 
 
 def main():
+    H.declare_trusted_process()   # 離線單元測試＝可信程序（沒有網頁伺服器）
     H.SQLITE_CONN = sqlite3.connect(":memory:", check_same_thread=False)
     H._ensure_schema(H.SQLITE_CONN)
     H.SUPABASE_ENABLED = True
