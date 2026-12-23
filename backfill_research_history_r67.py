@@ -23,27 +23,30 @@ def build_jobs(symbols):
     return jobs + [(k, s) + OTHER_RANGE for s in symbols for k in OTHER]
 
 
-def describe_invalid(kind, start, end, rows):
-    """公開日誌用:只列日期與價量欄位(公開行情),不列股票代號。"""
-    bad = [r for r in rows if not valid_rows(kind, str(r.get('stock_id', '')), start, end, [r])]
-    fields = ('date', 'open', 'max', 'min', 'close', 'Trading_Volume')
-    return {'rows': len(rows), 'bad': len(bad), 'dup_dates': len(rows) - len({r.get('date') for r in rows}) if kind == PRICE else 0,
-            'sample': [{k: r.get(k) for k in fields if k in r} for r in bad[:3]]}
-
-
 def valid_rows(kind, sym, start, end, rows):
-    """來源先驗證:代號、日期範圍;價格另驗高低與重複日期。零價量列(停牌)保留原值,由還原步驟處理。"""
+    """結構驗證(整批退回):代號、日期範圍、價格可解析且非負、價格日期不重複。"""
     for r in rows:
         if str(r.get('stock_id', '')) != sym or not start <= str(r.get('date', '')) <= end:
             return False
         if kind == PRICE:
             try:
-                o, h, l, c = (float(r[x]) for x in ('open', 'max', 'min', 'close'))
+                if min(float(r[x]) for x in ('open', 'max', 'min', 'close')) < 0:
+                    return False
             except (KeyError, TypeError, ValueError):
                 return False
-            if min(o, h, l, c) < 0 or h < l or (l > 0 and not (l <= o <= h and l <= c <= h)):
-                return False
     return kind != PRICE or len({r['date'] for r in rows}) == len(rows)
+
+
+def anomaly_dates(kind, rows):
+    """開高低收互相矛盾的日期。原值照存研究暫存列並標記;未經官方來源核對不得用於回測。"""
+    if kind != PRICE:
+        return []
+    out = []
+    for r in rows:
+        o, h, l, c = (float(r[x]) for x in ('open', 'max', 'min', 'close'))
+        if h < l or (l > 0 and not (l <= o <= h and l <= c <= h)):
+            out.append(r['date'])
+    return out
 
 
 def run(symbols, store, fetch, sleep=1.0):
@@ -56,7 +59,7 @@ def run(symbols, store, fetch, sleep=1.0):
         key = (meta['dataset'], meta['symbol'], meta['start'], meta['end'])
         seen.setdefault(key, {}).setdefault(meta['sha256'], (meta.get('chunks', 1), set()))[1].add(meta.get('chunk', 0))
     done = {k for k, v in seen.items() if any(len(got) == n for n, got in v.values())}
-    part, saved, empty, stop = used + 1, 0, 0, ''
+    part, saved, empty, flagged, stop = used + 1, 0, 0, 0, ''
     for kind, sym, start, end in jobs:
         if (kind, sym, start, end) in done:
             continue
@@ -66,13 +69,14 @@ def run(symbols, store, fetch, sleep=1.0):
             break
         if not valid_rows(kind, sym, start, end, rows):
             stop = 'invalid_rows'
-            print('invalid', kind, 'job', jobs.index((kind, sym, start, end)), describe_invalid(kind, start, end, rows))
+            print('invalid', kind, 'job', jobs.index((kind, sym, start, end)))
             break
         raw = json.dumps(rows, ensure_ascii=False, separators=(',', ':')).encode()
         packed = base64.b64encode(zlib.compress(raw)).decode()
         pieces = [packed[i:i + CHUNK] for i in range(0, len(packed), CHUNK)]
+        odd = anomaly_dates(kind, rows)
         meta = {'format': 'json-zlib-base64', 'dataset': kind, 'symbol': sym, 'start': start, 'end': end,
-                'rows': len(rows), 'state': 'ok' if rows else 'empty', 'chunks': len(pieces),
+                'rows': len(rows), 'state': 'anomaly' if odd else 'ok' if rows else 'empty', 'anomaly_dates': odd, 'chunks': len(pieces),
                 'sha256': hashlib.sha256(raw).hexdigest(),
                 'retrieved_at': datetime.datetime.now(datetime.timezone.utc).isoformat()}
         for i, piece in enumerate(pieces):
@@ -80,8 +84,9 @@ def run(symbols, store, fetch, sleep=1.0):
             part += 1
         saved += 1
         empty += not rows
+        flagged += bool(odd)
         time.sleep(sleep)
-    print('required', len(jobs), 'already', len(done), 'saved', saved, 'empty', empty, 'stop', stop or 'none')
+    print('required', len(jobs), 'already', len(done), 'saved', saved, 'empty', empty, 'flagged', flagged, 'stop', stop or 'none')
     return 2 if stop else 0
 
 
