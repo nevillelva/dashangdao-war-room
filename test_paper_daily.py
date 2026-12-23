@@ -250,7 +250,7 @@ def test_ui_admin_vs_viewer():
         at.run()
         assert not at.exception, at.exception
         if role == "admin":
-            assert not [w.value for w in at.warning if "失敗" in w.value] and len(at.dataframe) == 5 and at.metric[1].value.startswith("1 筆")
+            assert not [w.value for w in at.warning if "失敗" in w.value] and len(at.dataframe) == 5 and at.metric[1].value.startswith("1（")
             assert "哨兵理由" in at.dataframe[1].value.to_string() and "哨兵新聞" in at.dataframe[1].value.to_string()
         else:
             assert len(at.main.children) == 0, role
