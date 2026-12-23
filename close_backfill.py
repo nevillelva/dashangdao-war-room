@@ -14,6 +14,7 @@ import twse_openapi as to
 MIN_ROWS = 800
 MAX_MOVE = 0.12      # 台股單日漲跌幅限制 10%，留一點除權息參考價與四捨五入空間
 MIN_OK = 0.97
+MIN_COVERAGE = 0.9   # 某交易日快照中「有收盤價」的比例下限；正常日 98.6%～99.8%，其餘為當日無成交
 
 _PLAIN = re.compile(r"^(?!00)\d{4}$")
 
@@ -53,6 +54,14 @@ def _pg_all(make_query, page=1000, cap=5000):
     return out
 
 
+def coverage(sb, date_iso):
+    """某交易日快照的收盤價覆蓋率：{date, total, priced, ratio, ok}。該日沒有任何列也算不健康。"""
+    rows = _pg_all(lambda: sb.table("twse_market_snapshot").select("symbol,close_price").eq("trade_date", date_iso).order("symbol"))
+    priced = sum(1 for r in rows if r.get("close_price"))
+    ratio = priced / len(rows) if rows else 0
+    return {"date": date_iso, "total": len(rows), "priced": priced, "ratio": round(ratio, 4), "ok": ratio >= MIN_COVERAGE}
+
+
 def backfill_latest(sb, fetch_rows, today_iso, is_trading_day, dry=False):
     """fetch_rows()：回傳 OpenAPI STOCK_DAY_ALL 的 list（呼叫端負責 HTTP）。
     回傳 dict(status, date, written, ...)；status：filled／already_ok／rejected／no_data。任何例外由呼叫端接。"""
@@ -84,6 +93,8 @@ def backfill_latest(sb, fetch_rows, today_iso, is_trading_day, dry=False):
         return dict(info, status="rejected", date=d)
     todo = [{"trade_date": d, "symbol": s, "close_price": v["close"], "trading_value": v["trading_value"],
              "trading_volume": v["trading_volume"]} for s, v in out.items() if s in missing]
+    if not todo:     # 【R71】剩下的缺值來源也沒有（當日無成交），不是「補寫成功 0 筆」
+        return {"status": "already_ok", "date": d, "no_trade": len(missing)}
     if dry:
         return {"status": "dry", "date": d, "would_write": len(todo)}
     written = 0
