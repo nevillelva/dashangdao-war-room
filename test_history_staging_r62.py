@@ -20,3 +20,15 @@ def test_paths():
         assert all(x['set_name']=='r62_history_offline' for x in written)
         assert len(written)==(1 if bad else 3)
 if __name__=='__main__':test_paths();print('PASS staging and future-row rejection')
+
+def test_completed_generation_skips_provider():
+    env=dict(SUPABASE_URL='https://example.invalid',SUPABASE_KEY='fake',FINMIND_TOKEN='fake')
+    class Session:
+        def __init__(self):self.headers={}
+        def get(self,url,params,timeout):
+            meta={'symbols':['1234'],'start':'2018-01-01','end':'2026-04-30','completed_set':'r62_history_completed'} if params['set_name']=='eq.r62_backfill_control' else {'format':'r62_manifest','state':'complete','done':2,'start':'2018-01-01','end':'2026-04-30'}
+            return types.SimpleNamespace(raise_for_status=lambda:None,json=lambda:[{'meta':meta}])
+        def post(self,*a,**k):raise AssertionError('no writes needed')
+    with patch.dict(os.environ,env),patch.object(b.requests,'Session',Session),patch.object(b.requests,'get',side_effect=AssertionError('provider must not be called')):
+        assert b.main()==0
+if __name__=='__main__':test_completed_generation_skips_provider();print('PASS reuse completed generation')

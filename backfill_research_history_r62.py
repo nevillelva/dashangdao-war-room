@@ -9,6 +9,14 @@ def main():
     sb=requests.Session();sb.headers.update({'apikey':key,'Authorization':'Bearer '+key,'Content-Type':'application/json'})
     r=sb.get(url,params={'set_name':'eq.r62_backfill_control','part':'eq.0','select':'meta'},timeout=60);r.raise_for_status()
     ctrl=r.json()[0]['meta'];symbols=ctrl['symbols'];start,end=ctrl['start'],ctrl['end']
+    if ctrl.get('completed_set'):
+        r=sb.get(url,params={'set_name':'eq.'+ctrl['completed_set'],'meta->>format':'eq.r62_manifest','select':'meta'},timeout=60)
+        r.raise_for_status()
+        manifests=[x['meta'] for x in r.json()]
+        if any(m.get('state')=='complete' and m.get('done')==2*len(symbols) and m.get('start')==start and m.get('end')==end for m in manifests):
+            print('Verified completed research generation; no provider requests needed')
+            return 0
+        raise RuntimeError('Completed-set reference failed validation')
     dataset_name='r62_history_'+os.environ.get('GITHUB_RUN_ID','local')
     part=0;done=0;failed=0
     def save(meta,payload):

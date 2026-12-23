@@ -4,6 +4,9 @@ on:
     types: [opened, synchronize, reopened]
     paths: ['backfill_research_history_r62.py', '.github/workflows/research_history_r62.yml']
   workflow_dispatch:
+concurrency:
+  group: private-research-history
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
