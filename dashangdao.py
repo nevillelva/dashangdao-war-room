@@ -225,7 +225,7 @@ from dashangdao_helpers import (
     get_system_portfolio_stats, get_trail_config, list_intel_sources, load_rotation_cache,
     get_sector_winrate_ref, render_sector_winrate_panel, sector_winrate_table,   # 【10/6】族群別多空勝率回測參考表與顯示面板
     safe_upsert_big_holder, save_rotation_cache, sync_from_supabase_on_boot,
-    load_warcard_quickview_cache, save_warcard_quickview_cache, log_perf,
+    load_warcard_quickview_cache, save_warcard_quickview_cache, log_perf, carry_identity,
     # 【R98續110第七輪】
     fetch_big_holder_with_recursion, fetch_financial_health_cached,
     fetch_finmind_dividend_fallback, fetch_finmind_revenue, fetch_listed_only_codes,
@@ -2236,8 +2236,8 @@ def calculate_signal_with_timeout(symbol, config, timeout_sec=25):
         return {"code": symbol, "name": TW_STOCK_NAMES.get(symbol, symbol),
                 "error": f"計算逾時（超過{timeout_sec}秒還沒完成，通常是FinMind/"
                          f"yfinance當下嚴重延遲或被限流），已放棄等待，過一陣子"
-                         f"再試一次；如果持續逾時，去側欄「🩺資料源健康度檢查」"
-                         f"確認資料源狀態"}
+                         f"再試一次"
+                         + ("；如果持續逾時，去側欄「🩺資料源健康度檢查」確認資料源狀態" if is_admin() else "")}
     if 'error' in _result_holder:
         raise _result_holder['error']
     return _result_holder.get('value')
@@ -2814,8 +2814,8 @@ def render_stock_card_ui(c, is_portfolio=False, profit=0, roi=0, ent_p=0):
     if c.get('error') and not any(k in c for k in ('score', 'signal_text', 'price')):
         st.warning(f"⚠️ {c.get('name', c.get('code', ''))} 這次抓不到完整資料，"
                   f"沒辦法算出戰卡（原因：{c.get('error')}）。通常是FinMind額度用盡"
-                  f"+yfinance同時限流或抓不到（K棒不足21根門檻），過一陣子再試一次，"
-                  f"或稍後看側欄「🩺資料源健康度檢查」確認資料源是否正常。")
+                  f"+yfinance同時限流或抓不到（K棒不足21根門檻），過一陣子再試一次"
+                  + ("，或稍後看側欄「🩺資料源健康度檢查」確認資料源是否正常。" if is_admin() else "。"))
         return
 
     gain_v = float(c.get('gain', 0))
@@ -3949,7 +3949,7 @@ with st.sidebar:
         st.caption("☁️ 雲端還原：✅ 成功")
     else:
         st.caption("☁️ 雲端還原：⚠️ 失敗或雲端目前沒有存過資料")
-    if st.button("☁️ 重新從雲端還原持倉/雷達/觀察清單", width="stretch"):
+    if st.button("☁️ 重新從雲端還原持倉/雷達/觀察清單" if is_admin() else "🔄 重新整理公開觀察清單", width="stretch"):
         _hydrated = hydrate_state_from_cloud()
         st.session_state['cloud_hydrated'] = _hydrated
         if _hydrated:
@@ -3969,10 +3969,11 @@ with st.sidebar:
 
     # 【R95續11/22】券商分點：GitHub Actions連不上HiStock，改成只抓持倉+
     # 雷達清單(遠低於限流門檻)，放棄全市場。斷點續傳沿用Supabase進度真相。
-    st.markdown("<span class='m-tooltip' style='font-size:12px; color:#888;'>"
-               "ⓘ 只會抓持倉+雷達清單，不是全市場"
-               "<span class='m-tooltiptext'>只抓你關心的：持倉+雷達清單，不是全市場，"
-               "避免燒光免費額度。</span></span>", unsafe_allow_html=True)
+    if is_admin():
+        st.markdown("<span class='m-tooltip' style='font-size:12px; color:#888;'>"
+                   "ⓘ 只會抓持倉+雷達清單，不是全市場"
+                   "<span class='m-tooltiptext'>只抓你關心的：持倉+雷達清單，不是全市場，"
+                   "避免燒光免費額度。</span></span>", unsafe_allow_html=True)
     if is_admin():   # 【R65】內部運維只給管理者
         with st.expander("📊 補跑今日券商分點", expanded=False):
             st.caption("只抓你的持倉+雷達清單（通常幾十檔，遠低於HiStock的限流門檻，"
@@ -8186,8 +8187,9 @@ if nav_section == "情報覆盤":
                             f"（不是「產業成員太少」，是股價資料源本身這次全部失敗）。")
                     if _diag.get('last_error'):
                         st.caption(f"最後一筆失敗訊息（僅供參考，不代表每檔原因都一樣）：{_diag['last_error']}")
-                    st.caption("可能原因：FinMind/yfinance這次剛好都連不上（可以去🩺資料源健康度檢查/"
-                              "🔑FinMind額度狀態確認）；或掃描檔數暫時超過股價資料源能承受的並發量，"
+                    st.caption("可能原因：FinMind/yfinance這次剛好都連不上"
+                              + ("（可以去🩺資料源健康度檢查/🔑FinMind額度狀態確認）" if is_admin() else "")
+                              + "；或掃描檔數暫時超過股價資料源能承受的並發量，"
                               "可以先調小掃描檔數再試一次。")
                 else:
                     st.info("沒有產業達到最低檔數門檻（每個產業至少3檔），試著加大掃描檔數。")
@@ -10535,13 +10537,15 @@ if nav_section == "盤中作戰":
             _QO_TOTAL_TIMEOUT = 60
             _qo_state = {'timed_out': False}
 
+            _qo_save_as_me = carry_identity(save_warcard_quickview_cache)   # 【R66】callback 在別的執行緒跑
+
             def _qo_late_save(_fut, _code):
                 if not _qo_state['timed_out'] or _fut.cancelled():
                     return
                 try:
                     _lc = _fut.result()
                     if _lc and not _lc.get('error'):
-                        save_warcard_quickview_cache({_code: _lc}, _qo_today_str)
+                        _qo_save_as_me({_code: _lc}, _qo_today_str)
                 except Exception:
                     pass
             _qo_c0 = time.time()
@@ -10751,8 +10755,8 @@ if nav_section == "盤中作戰":
             else:
                 _fail_sample = st.session_state.get('qo_last_fail_sample', '')
                 st.warning(f"⚠️ 清單有 {len(codes)} 檔，但這次全部抓價失敗（不是清單是空的）。"
-                          "⚠️ 注意：🩺資料源健康度檢查測的是「單一探測請求通不通」，不是這條完整計算流程"
-                          "本身有沒有問題——健康度檢查全綠不代表這裡一定沒事，兩者是不同層次的檢查。"
+                          + ("⚠️ 注意：🩺資料源健康度檢查測的是「單一探測請求通不通」，不是這條完整計算流程"
+                             "本身有沒有問題——健康度檢查全綠不代表這裡一定沒事，兩者是不同層次的檢查。" if is_admin() else "")
                           + (f"\n\n最後一筆失敗訊息（僅供參考）：{_fail_sample}" if _fail_sample else ""))
             return results
         # 【R96調整】有產業分組時rows已排好序，不能再用sort_values覆蓋掉。

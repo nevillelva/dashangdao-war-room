@@ -15,7 +15,8 @@ from google.protobuf.json_format import MessageToDict
 import dashangdao_helpers as H
 
 FAILS = []
-PUBLIC_CACHE_TABLES = {"app_data_cache", "warcard_cache", "live_quote_cache", "perf_log", "data_source_health_log"}
+LOG_TABLES = {"perf_log", "data_source_health_log"}   # 唯讀只准新增日誌，快取一律不寫
+REQUIRED_BUTTONS = ("強制重整畫面", "重新整理公開觀察清單", "執行回測", "執行完整濾網回測", "計算族群輪動", "開始篩選", "計算目前大盤位階")
 
 
 def check(name, ok, info=""):
@@ -70,7 +71,7 @@ def local_state():
 
 
 def private_writes(start):
-    return [w for w in env.WRITES[start:] if w[1] not in PUBLIC_CACHE_TABLES or w[0] not in ("insert", "upsert")]
+    return [w for w in env.WRITES[start:] if w[1] not in LOG_TABLES or w[0] != "insert"]
 
 
 def new_app():
@@ -192,6 +193,8 @@ def viewer_round(at, label):
         check(f"{label} {nav} 無例外", not at.exception, [e.value for e in at.exception])
         check(f"{label} {nav} 哨兵 0 命中", not hits(at), hits(at))
         check(f"{label} {nav} 沒有下載按鈕", not downloads(at), downloads(at))
+        if "盤中作戰" in nav:   # 本閘門全程斷網：缺報價必須明講抓不到，不可當成正常價格顯示
+            check(f"{label} 缺報價有明確提示", "抓價失敗" in screen(at) or "抓不到" in screen(at))
         shown = sorted(ops_shown(at))
         check(f"{label} {nav} 沒有運維／私人面板", not shown, shown)
         todo = [(b.key, b.label) for b in at.button if not b.disabled and "登出" not in b.label and "登入" not in b.label]
@@ -203,13 +206,15 @@ def viewer_round(at, label):
             w0 = len(env.WRITES)
             match[0].click(); at.run()
             clicked.append(f"{nav}:{lab}")
-            bad = (hits(at), [e.value[:200] for e in at.exception], private_writes(w0), local_state() != s0)
+            bad = (hits(at), [e.value[:200] for e in at.exception], private_writes(w0), local_state() != s0, downloads(at))
             if any(bad):
-                check(f"{label} 按「{lab}」(哨兵/例外/禁止寫入/本機變動)", False, bad)
+                check(f"{label} 按「{lab}」(哨兵/例外/禁止寫入/本機變動/下載)", False, bad)
             if at.radio(key="main_nav_section").value != nav:
                 at.radio(key="main_nav_section").set_value(nav); at.run()
     check(f"{label} 逐一點按 {len(clicked)} 個按鈕後無違規", len(clicked) > 0 and not any("按「" in f and f.startswith(label) for f in FAILS))
     print(f"  {label} 點過：{clicked}")
+    missing = [w for w in REQUIRED_BUTTONS if not any(w in c for c in clicked)]
+    check(f"{label} 必要按鈕全部點到", not missing, missing)
     for k in ("portfolio", "analysis_history", "intelligence_pool"):
         check(f"{label} session {k} 為空", len(at.session_state[k]) == 0, at.session_state[k])
     check(f"{label} session 無哨兵", not [s for s in env.SENTINELS if s in repr({k: at.session_state[k] for k in

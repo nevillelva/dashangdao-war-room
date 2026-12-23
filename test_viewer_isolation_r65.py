@@ -1,5 +1,5 @@
 """R65：唯讀／身分不明的隔離閘門（離線；假 Supabase 與暫存 SQLite）。任何一項不符即非零結束。"""
-import os, sys, sqlite3, threading, tempfile, inspect
+import os, sys, sqlite3, threading, tempfile, inspect, json, ast
 os.chdir(tempfile.mkdtemp()); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import streamlit as st
 import dashangdao_helpers as h
@@ -96,7 +96,13 @@ for role in ("viewer", None):
     for t in ("perf_log", "warcard_cache", "live_quote_cache"):
         _, w, _d = writes(lambda: c.table(t).delete().execute()); check(f"{role} 不可刪 {t}", w == 0)
     _, w, _d = writes(lambda: c.table("app_data_cache").upsert({"cache_key": "private:x", "value": 1}).execute()); check(f"{role} 不可寫任意快取鍵", w == 0)
-    _, w, _d = writes(lambda: c.table("app_data_cache").upsert({"cache_key": "revenue:2330", "value": 1}).execute()); check(f"{role} 可寫公開快取", w == 1)
+    # 【R66】公開快取也不可寫（預熱除外）；日誌只能新增
+    for t in ("warcard_cache", "live_quote_cache", "app_data_cache"):
+        _, w, _d = writes(lambda: [getattr(c.table(t), m)({"cache_key": "revenue:2330"}).execute() for m in ("insert", "upsert")])
+        check(f"{role} 不可寫快取 {t}", w == 0)
+    for t in ("perf_log", "data_source_health_log"):
+        _, w, _d = writes(lambda: c.table(t).insert({"a": 1}).execute()); check(f"{role} 可新增日誌 {t}", w == 1)
+        _, w, _d = writes(lambda: c.table(t).upsert({"a": 1}).execute()); check(f"{role} 不可覆蓋日誌 {t}", w == 0)
     for fn in ("get_stats", "do_write"):
         _, w, _d = writes(lambda: c.rpc(fn).execute()); check(f"{role} rpc {fn} 拒絕", w == 0)
     for a in ("storage", "postgrest"):
@@ -161,6 +167,51 @@ st.session_state.update(user_role="viewer", portfolio={"2330": SECRET}, pinned_s
                         revenue_override={"2330": {"memo": SECRET}}, dividend_override={}, bigholder_override={})
 h.scrub_private_session()
 check("viewer session 無哨兵", SECRET not in repr(dict(st.session_state)), dict(st.session_state))
+
+# 8. 【R66】預熱身分：只能寫公開快取，經 carry_identity 帶到其他執行緒
+_role[0] = "viewer"
+h._TL.preheat = True
+for t in ("warcard_cache", "live_quote_cache"):
+    _, w, _d = writes(lambda: c.table(t).upsert({"a": 1}).execute()); check(f"預熱可寫 {t}", w == 1)
+_, w, _d = writes(lambda: c.table("app_data_cache").upsert({"cache_key": "private:x"}).execute()); check("預熱仍不可寫任意快取鍵", w == 0)
+_, w, _d = writes(lambda: c.table("system_portfolio").insert({"a": 1}).execute()); check("預熱不可寫私人表", w == 0)
+later = h.carry_identity(lambda: c.table("warcard_cache").upsert({"a": 1}).execute())
+h._TL.preheat = False; _role[0] = None
+def _in_thread(fn):
+    t = threading.Thread(target=fn); t.start(); t.join()
+_, w, _d = writes(lambda: _in_thread(later)); check("callback 帶著預熱身分", w == 1)
+_, w, _d = writes(lambda: _in_thread(h.carry_identity(lambda: c.table("warcard_cache").upsert({"a": 1}).execute())))
+check("callback 不會憑空取得寫入權", w == 0)
+
+# 9. 【R66】戰卡公開投影：巢狀私人欄位、釘選標籤、未列明的鍵都不外流
+_role[0] = "viewer"
+card = {"signal_text": "x", "score": 1, "blood_line": SECRET, "brand_new_key": SECRET,
+        "weekly": {"trend": "up", "entry_price": SECRET, "deep": [{"holding_note": SECRET, "ok": 1}]}}
+DATA["warcard_cache"] = [{"symbol": "2330", "trade_date": "d", "is_full": False, "payload": json.dumps(card)},
+                         {"symbol": "2317", "trade_date": "d", "is_full": False, "payload": "not-json"}]
+DATA["overnight_scan_results"] = [{"symbol": "2330", "card_snapshot": card}]
+got = c.table("warcard_cache").select("*").execute().data
+check("viewer 戰卡快取無私人值", SECRET not in repr(got), got)
+check("viewer 戰卡保留公開欄位", json.loads(got[0]["payload"]) == {"signal_text": "x", "score": 1, "blood_line": "手動強制加入",
+      "weekly": {"trend": "up", "deep": [{"ok": 1}]}}, got)
+check("壞掉的戰卡不原樣回傳", got[1]["payload"] is None, got)
+got = c.table("overnight_scan_results").select("*").execute().data
+check("viewer 掃描快照無私人值", SECRET not in repr(got), got)
+_role[0] = "admin"
+check("admin 戰卡快取原樣", json.loads(c.table("warcard_cache").select("*").execute().data[0]["payload"])["blood_line"] == SECRET)
+
+# 10. 【R66】戰卡的每個輸出欄位都要在公開清單裡（新增欄位時這裡會提醒）
+src = os.path.dirname(os.path.abspath(__file__))
+def _fn(path, name):
+    return next(n for n in ast.parse(open(os.path.join(src, path), encoding="utf-8").read()).body
+                if isinstance(n, ast.FunctionDef) and n.name == name)
+keys = set()
+for path, name in (("dashangdao.py", "calculate_signals_worker"), ("warroom_core.py", "compute_rule_features")):
+    for n in ast.walk(_fn(path, name)):
+        d = n.value if isinstance(n, ast.Return) else None
+        if isinstance(d, ast.Dict):
+            keys |= {k.value for k in d.keys if isinstance(k, ast.Constant)}
+check("戰卡欄位都已分類", len(keys) > 60 and not keys - h.CARD_PUBLIC_KEYS - {"blood_line"}, (len(keys), sorted(keys - h.CARD_PUBLIC_KEYS)))
 
 print(f"\n失敗 {len(FAILS)} 項")
 sys.exit(1 if FAILS else 0)

@@ -4,8 +4,11 @@ import json, os
 
 TODAY = "2026-12-23"
 ADMIN_PIN, VIEWER_PIN = "adm-test-only", "view-test-only"
-MODE = {"cloud": "ok"}
+MODE = {"cloud": "ok", "quote": "fail"}
 WRITES = []   # (op, table)
+PAYLOADS = []   # (table, payload)
+PREHEAT_TOKEN = "preheat-test-only"
+QUOTE_PRICE = 123.45   # 合成的即時報價
 # 哨兵：管理者看得到、唯讀一個都不能出現
 SENTINELS = ["9911", "98765.4", "9922", "9923", "9924", "9925", "哨兵", "87654", "55443322", "55,443,322", "9933", "76543", "5555",
              "9944", "65432", "9955", "34567", "9966", "9977", "9988"]
@@ -22,6 +25,7 @@ def _closed(sym, tt):
 
 
 TABLES = {
+    "system_config": [{"config_key": "preheat_token", "config_value": PREHEAT_TOKEN}],
     "user_state": [{"state_key": "commander_main", "state_value": {
         "portfolio": {"9911": {"entry_price": 98765.43, "qty": 7, "side": "long"}},
         "pinned_stocks": {"2330": "哨兵標籤"}, "observe_stocks": {}, "analysis_history": {"9911": "哨兵分析"}}}],
@@ -52,8 +56,8 @@ class _Res:
 
 
 class _Query:
-    def __init__(self, table, op="select"):
-        self.t, self.op, self.f = table, op, []
+    def __init__(self, table, op="select", payload=None):
+        self.t, self.op, self.f, self.p = table, op, [], payload
 
     def eq(self, k, v):
         self.f.append((k, v)); return self
@@ -70,6 +74,7 @@ class _Query:
             raise ConnectionError("synthetic outage")
         if self.op != "select":
             WRITES.append((self.op, self.t))
+            PAYLOADS.append((self.t, self.p))
             if MODE["cloud"] == "refuse" and self.t.startswith("backtest_"):
                 raise PermissionError("synthetic refusal")
             return _Res([{"run_id": 77}])
@@ -81,9 +86,9 @@ class _Table:
         self.n = name
 
     def select(self, *a, **k): return _Query(self.n)
-    def insert(self, *a, **k): return _Query(self.n, "insert")
-    def update(self, *a, **k): return _Query(self.n, "update")
-    def upsert(self, *a, **k): return _Query(self.n, "upsert")
+    def insert(self, p=None, *a, **k): return _Query(self.n, "insert", p)
+    def update(self, p=None, *a, **k): return _Query(self.n, "update", p)
+    def upsert(self, p=None, *a, **k): return _Query(self.n, "upsert", p)
     def delete(self, *a, **k): return _Query(self.n, "delete")
 
 
@@ -104,8 +109,31 @@ def install():
     with open("54088_database.json", "w", encoding="utf-8") as f:
         json.dump({"portfolio": {"9955": {"entry_price": 34567.89, "qty": 3}}, "pinned_stocks": {"2330": "哨兵本機標籤"}}, f)
     import pandas as pd
+    import yfinance
     import dashangdao_helpers as H
     import warroom_core as W
+
+    class _Ticker:
+        def __init__(self, *a, **k): self.info = {}
+        @property
+        def fast_info(self): raise ConnectionError("offline test")
+        def history(self, *a, **k):
+            if MODE["quote"] != "ok":
+                raise ConnectionError("offline test")
+            idx = pd.bdate_range(end=TODAY, periods=130)
+            close = [100 + i * 0.18 for i in range(130)]
+            return pd.DataFrame({"Open": close, "High": [c + 1 for c in close], "Low": [c - 1 for c in close],
+                                 "Close": close, "Volume": [3_000_000.0] * 130}, index=idx)
+    yfinance.Ticker = _Ticker
+    _live = H._get_live_quotes_pair_cached
+
+    def _quotes(pairs):
+        if MODE["quote"] != "ok":
+            return _live(pairs)
+        q = {"ok": True, "price": QUOTE_PRICE, "time": "10:00:00", "date": TODAY.replace("-", ""), "change_pct": 1.0,
+             "open": 122.0, "high": 124.0, "low": 121.0, "prev_close": 122.2, "bids": [], "asks": []}
+        return {p[0]: dict(q) for p in pairs}, None
+    H._get_live_quotes_pair_cached = _quotes
     rows = [{"stock": "2330", "date": "2026-01-02", "signal": "🔥 偏多攻擊", "future_3d_ret": 1.0, "future_5d_ret": 1.0,
              "future_10d_ret": 2.0, "is_breached": 0, "filter": "查1"}]
     summary = pd.DataFrame([{"訊號": "🔥 偏多攻擊", "樣本數": 1}])

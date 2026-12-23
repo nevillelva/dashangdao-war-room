@@ -3191,14 +3191,7 @@ def _sb_safe(fn, *args, _timeout=15, **kwargs):
         return False, None
     _executor = _get_sb_call_executor()
     try:
-        role = _current_role()
-
-        def _run():
-            _TL.role = role
-            try:
-                return fn(*args, **kwargs)
-            finally:
-                _TL.role = None
+        _run = carry_identity(lambda: fn(*args, **kwargs))
         future = _executor.submit(_run)
         return True, future.result(timeout=_timeout)
     except concurrent.futures.TimeoutError:
@@ -4700,6 +4693,8 @@ def load_warcard_quickview_cache(codes, trade_date):
             try:
                 card = json.loads(row['payload'])
                 if isinstance(card, dict) and card.get('signal_text') is not None:
+                    # 【R66】共享快取不含任何人的釘選標籤；顯示時套用目前身分自己的
+                    card['blood_line'] = st.session_state.get('pinned_stocks', {}).get(row['symbol'], NEUTRAL_PIN_LABEL)
                     out[row['symbol']] = card
             except Exception:
                 continue   # 單筆還原失敗只跳過該檔、改重算，不影響其他檔
@@ -4736,7 +4731,8 @@ def save_warcard_quickview_cache(cards_map, trade_date):
             if not isinstance(_card, dict):
                 continue
             try:
-                _payload = json.dumps(_card, allow_nan=True, default=str, ensure_ascii=False)
+                _payload = json.dumps({**_card, "blood_line": NEUTRAL_PIN_LABEL}, allow_nan=True, default=str,
+                                      ensure_ascii=False)
             except (TypeError, ValueError):
                 continue   # 這檔序列化不了就跳過，不寫、不影響其他檔
             rows.append({"symbol": _sym, "trade_date": trade_date, "is_full": False,
@@ -6200,9 +6196,10 @@ def hydrate_state_from_cloud():
 # 判斷「目前是不是 viewer」只看 Streamlit session 的 user_role；沒有 session 的背景執行緒
 # 看不出身分，仍只能寫入白名單內的快取/日誌表之外的情況由 UI 層與各函式守門負責（已知限制）。
 # ==============================================================================
-VIEWER_WRITABLE_TABLES = frozenset({
-    "perf_log", "data_source_health_log", "app_data_cache", "warcard_cache", "live_quote_cache",
-})
+# 【R66】唯讀／身分不明只能新增日誌；公開快取僅限「開盤前預熱」這個由伺服器 token 驗證、沒有使用者輸入的流程。
+VIEWER_LOG_TABLES = frozenset({"perf_log", "data_source_health_log"})
+PREHEAT_CACHE_TABLES = frozenset({"warcard_cache", "live_quote_cache", "app_data_cache"})
+VIEWER_WRITABLE_TABLES = VIEWER_LOG_TABLES | PREHEAT_CACHE_TABLES   # ui_selftest 判讀用的聯集
 # viewer 可按的按鈕：只做「查詢/計算/重新整理/顯示」，不改資料、不呼叫付費 AI、不觸發排程。
 VIEWER_BUTTON_ALLOW = (
     "登出", "強制重整畫面", "重新從雲端還原", "查詢", "計算", "開始篩選", "執行回測", "執行完整濾網回測",
@@ -6267,8 +6264,8 @@ VIEWER_READABLE_TABLES = frozenset(VIEWER_PUBLIC_COLUMNS)
 VIEWER_CACHE_PREFIXES = ("revenue:", "dividend_fallback:", "pe_hist:", "overnight_macro_last_good")
 VIEWER_CONFIG_KEYS = frozenset({
     "div_yield_min", "boot_refill_days", "warcard_cache_enabled", "trail_stop_enabled", "trail_stop_mult",
-    "trail_stop_activate_mult", "factor_weights_json", "rotation_scan_cache", "taiex_last",
-    "industry_map_backup_cache", "industry_leader_map", "mis_circuit_breaker_enabled", "etf_corp_actions_v1",
+    "trail_stop_activate_mult", "rotation_scan_cache", "taiex_last",
+    "industry_map_backup_cache", "mis_circuit_breaker_enabled", "etf_corp_actions_v1",
     "etf_no_trade_v1", "sector_map_v1",
 })
 # 依查詢條件放行：(欄位, 允許判斷)。沒帶這個條件的查詢一律回空。
@@ -6308,6 +6305,33 @@ def _current_role():
         return st.session_state.get("user_role") or None
     except Exception:
         return None
+
+
+def _is_preheat():
+    """目前是否為開盤前預熱（唯讀身分＋伺服器驗過 token 的 session）。"""
+    if getattr(_TL, "preheat", False):
+        return True
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        if get_script_run_ctx() is None:
+            return False
+        return bool(st.session_state.get("_preheat_mode")) and st.session_state.get("user_role") == "viewer"
+    except Exception:
+        return False
+
+
+def carry_identity(fn):
+    """把目前身分帶進之後在其他執行緒執行的 callback。"""
+    role, preheat = _current_role(), _is_preheat()
+
+    def run(*a, **k):
+        old = (getattr(_TL, "role", None), getattr(_TL, "preheat", False))
+        _TL.role, _TL.preheat = role, preheat
+        try:
+            return fn(*a, **k)
+        finally:
+            _TL.role, _TL.preheat = old
+    return run
 
 
 def _full_read_access():
@@ -6385,7 +6409,58 @@ def _redact_brief(row):
     return out
 
 
-_VIEWER_ROW_FILTERS = {"user_state": _redact_user_state, "premarket_brief": _redact_brief}
+# 【R66】戰卡是整包 JSON：唯讀只拿列明的欄位；巢狀內容再剔除持倉／成本類鍵；釘選標籤一律換掉。
+CARD_PUBLIC_KEYS = _c("""above_all_ma atk_zone atr_val bb_upper bias_val big_holder big_holder_date buffer_pct
+    cheap_price closing_strength code color_border d_buy d_val day_trader_ratio day_trading def_line def_price
+    detected_patterns disposal_risk div_display div_yield dream_price eps error f_10d f_10d_pct f_5d f_5d_pct f_buy
+    f_pct f_vwap fair_price future gain has_margin hi20_break high_20 high_today intraday_str is_first_red is_red
+    is_yesterday_strong k_val kd_cross_today kdj_str landmine latest_db_date limit_up_close low_today ma20 ma5 ma60
+    ma60_rising ma_converge_prev macd_color macd_str manual_div_mode manual_mode margin_diff margin_regime mf_cost
+    mkt_bull name near_ma20_pct ok open_today past pe pe_extreme pe_hist_ok pe_p25 pe_p50 pe_p75 pe_percentile
+    prev_close price price_date price_is_stale pullback_health reason reasons rebound_health records rev_cycle_up
+    rev_mom rev_month rev_ok rev_yoy rsi_dual rsi_val score season_end_warning signal_bg signal_text sparkline_html
+    t_10d t_10d_pct t_5d t_5d_pct t_buy t_pct t_vwap today_up trail_active trail_stop trend_gate trend_regime uptrend
+    uptrend_prev value_score vol vol_5d_mean vol_change_str vol_ratio vol_ratio_label volume_followthrough warning
+    weekly weekly_trend_gate""")
+NEUTRAL_PIN_LABEL = "手動強制加入"
+_PRIVATE_NESTED = re.compile(r"cost|pnl|profit|portfolio|holding|note|capital|entry|ent_p|lots|blood_line|secret", re.I)
+
+
+def _scrub_nested(v):
+    if isinstance(v, dict):
+        return {k: _scrub_nested(x) for k, x in v.items() if not _PRIVATE_NESTED.search(str(k))}
+    if isinstance(v, list):
+        return [_scrub_nested(x) for x in v]
+    return v
+
+
+def _public_card(card):
+    if not isinstance(card, dict):
+        return None
+    out = {k: _scrub_nested(v) for k, v in card.items() if k in CARD_PUBLIC_KEYS}
+    if "blood_line" in card:
+        out["blood_line"] = NEUTRAL_PIN_LABEL
+    return out
+
+
+def _redact_warcard(row):
+    if "payload" in row:
+        try:
+            card = _public_card(json.loads(row["payload"]))
+        except (TypeError, ValueError):
+            card = None
+        row["payload"] = None if card is None else json.dumps(card, allow_nan=True, ensure_ascii=False)
+    return row
+
+
+def _redact_scan(row):
+    if "card_snapshot" in row:
+        row["card_snapshot"] = _public_card(row["card_snapshot"])
+    return row
+
+
+_VIEWER_ROW_FILTERS = {"user_state": _redact_user_state, "premarket_brief": _redact_brief,
+                       "warcard_cache": _redact_warcard, "overnight_scan_results": _redact_scan}
 
 
 def _public_row(name, row):
@@ -6473,8 +6548,10 @@ class _BlockedQuery:
 
 
 def _public_write_allowed(name, method, payload):
-    """唯讀／身分不明的寫入：只准公開快取與日誌的新增/覆蓋。"""
-    if method not in VIEWER_WRITE_METHODS or name not in VIEWER_WRITABLE_TABLES:
+    """唯讀／身分不明的寫入：只准新增日誌；預熱流程另准新增/覆蓋公開快取。"""
+    if name in VIEWER_LOG_TABLES:
+        return method == "insert"
+    if method not in VIEWER_WRITE_METHODS or name not in PREHEAT_CACHE_TABLES or not _is_preheat():
         return False
     if name == "app_data_cache":
         rows = payload if isinstance(payload, list) else [payload]
