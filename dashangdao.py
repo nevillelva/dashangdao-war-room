@@ -7624,7 +7624,7 @@ if nav_section == "策略回測":
             _perf_df = pd.DataFrame([
                 {'方向': '🔴 做多（舊評分規則）', **_stats['long_closed']},
                 {'方向': '🔵 做空', **_stats['short_closed']},
-                {'方向': '🐉 做多（回測規則·穿山惡龍，已扣成本）', **_stats.get('bt_closed', {'筆數': 0, '勝率%': None, '平均報酬%': None, '總損益': 0})},
+                {'方向': '🐉 做多（回測規則合計，已扣成本）', **_stats.get('bt_closed', {'筆數': 0, '勝率%': None, '平均報酬%': None, '總損益': 0})},
             ])
             st.dataframe(_style_pnl_columns(_perf_df, ['平均報酬%', '總損益']),
                          width="stretch", hide_index=True)

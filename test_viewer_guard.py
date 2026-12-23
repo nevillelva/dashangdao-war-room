@@ -38,7 +38,7 @@ def app():
     st.session_state["_read_ok"] = bool(rd)
 
     for lab in ["💾 儲存這組權重", "🚀 批次解析並寫入 mops_financial_snapshot", "🔍 查詢異常歷史", "🔄 計算族群輪動",
-                "🤖 解鎖 NVIDIA 戰略推演", "🔄 立即補跑千張大戶", "➕加入雷達", "🧹 一次清空全部", "🚪 登出", "🔄 強制重整畫面"]:
+                "🤖 解鎖 NVIDIA 戰略推演", "🔄 立即補跑千張大戶", "➕加入雷達", "🧹 一次清空全部", "🚪 登出", "🔄 強制重整畫面", "🧮 試算", "🧮 試算股債配置"]:
         st.button(lab, key=lab)
     col = st.columns(2)[0]
     col.button("🗑 確認刪除", key="colbtn")
@@ -50,7 +50,7 @@ def app():
 at = AppTest.from_function(app, default_timeout=60).run()
 assert not at.exception, [e.value for e in at.exception]
 state = {b.key: b.disabled for b in at.button}
-expect_enabled = {"🔍 查詢異常歷史", "🔄 計算族群輪動", "🚪 登出", "🔄 強制重整畫面", "colbtn2"}
+expect_enabled = {"🔍 查詢異常歷史", "🔄 計算族群輪動", "🚪 登出", "🔄 強制重整畫面", "colbtn2", "🧮 試算", "🧮 試算股債配置"}
 for k, dis in state.items():
     if k in expect_enabled:
         assert not dis, f"唯讀白名單按鈕不該被停用：{k}"
