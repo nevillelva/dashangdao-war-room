@@ -1,0 +1,26 @@
+name: Private research history backfill R67
+on:
+  push:
+    branches: [r67-history-backfill]
+    paths: ['backfill_research_history_r67.py', '.github/workflows/research_history_r67.yml']
+concurrency:
+  group: private-research-history
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  history:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests
+      - name: Fetch into private research staging rows
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+        run: python backfill_research_history_r67.py
