@@ -1,0 +1,44 @@
+name: 手動-模擬倉每日檢討（只讀交易，寫私有報告）
+
+# 【候選】只能手動執行，刻意不設定時觸發。要每天自動產生，需老闆另行確認後才加上排程
+# （建議工作日台北 23:15，且排在夜間選股與當日行情補齊之後）。
+on:
+  workflow_dispatch:
+    inputs:
+      day:
+        description: '檢討日 YYYY-MM-DD（留空＝最近交易日）'
+        required: false
+        default: ''
+        type: string
+      write:
+        description: '1＝寫入私有報告；0＝只預覽筆數'
+        required: false
+        default: '0'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paper-daily
+  cancel-in-progress: false
+
+jobs:
+  review:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python test_ledger_stats.py && python test_paper_daily.py
+      - run: python paper_daily.py
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          REVIEW_DAY: ${{ inputs.day }}
+          REVIEW_WRITE: ${{ inputs.write }}

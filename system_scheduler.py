@@ -10384,9 +10384,11 @@ def stage_nightly_analysis_report(sb):
     _sections = []
 
     try:
-        rows = _wc.sb_fetch_all(lambda: sb.table("system_portfolio").select("side,trade_type,exit_reason,realized_roi")
+        rows = _wc.sb_fetch_all(lambda: sb.table("system_portfolio").select(
+            "id,side,trade_type,exit_reason,realized_roi,realized_pnl,entry_price,exit_price,entry_date,exit_date")
                .eq("status", "closed").order("id"))   # 【2026-10-07】分頁，避免超過 1000 列默默少算
-        df = pd.DataFrame(rows)
+        import ledger_stats as _ls   # 【R71】與網頁同一套排除規則（假單、影子單）；只影響這份報告的顯示
+        df = pd.DataFrame(_ls.performance_rows(rows))
         if not df.empty:
             _lines = ["**波段勝率總覽（依方向分類）**\n"]
             _lines.append("| 方向 | 樣本數 | 勝率 | 平均報酬 |")

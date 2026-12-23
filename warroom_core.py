@@ -10405,15 +10405,8 @@ def is_instant_exit_artifact(r):
     【2026-10-05 查出】舊版尾盤出場檢查在「同一輪剛進場的單」上也立即判斷，結果 entry_price == exit_price、報酬 0.00% 的
     「進場即出場」假單（波段單：做空 405/703、做多 70/303）。它們不是真實交易，會把勝率/平均報酬/樣本數全部帶偏
     （做空勝率看起來 24%，剔除後約 57%）。程式已在 10/5 修掉(_entered_ids)，這個函式用來在統計時把歷史假單排除。
-    判定：波段單、已結算、進出價完全相同、報酬為 0。真實交易剛好同價出場的機率很低（<3%），可接受。
+    判定集中在 ledger_stats.is_artifact：波段、進出同價、報酬 0，且同日或缺陷修正日（2026-10-05）前出場；之後隔夜平盤的單是真實交易，不排除。
     """
-    try:
-        if (r.get("trade_type") or "swing") != "swing":
-            return False
-        ep, xp = r.get("entry_price"), r.get("exit_price")
-        if ep is None or xp is None:
-            return False
-        return float(ep) == float(xp) and abs(float(r.get("realized_roi") or 0.0)) < 1e-9
-    except (TypeError, ValueError):
-        return False
+    from ledger_stats import is_artifact
+    return is_artifact(r)
 

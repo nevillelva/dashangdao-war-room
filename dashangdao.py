@@ -93,7 +93,7 @@ from warroom_core import (
     DEF_LINE_ATR_MULT, DEF_LINE_ATR_MULT_TIGHTENED, COMMON_BROKER_BRANCHES,
     DAY_TRADER_BROKERS, check_day_trader_alert, get_dynamic_day_trader_brokers,
     # 【R98續110新增】P2-2最大拉回計算精確化用
-    compute_true_mdd_from_snapshots, is_instant_exit_artifact,
+    compute_true_mdd_from_snapshots,
     compute_day_trader_ratio_from_broker_flows, compute_buyer_seller_branch_diff_proxy,
     fetch_finnhub_quote,
     compute_financial_risk_score, compute_valuation_models, compute_valuation_river,
@@ -265,6 +265,7 @@ print(f"🔁 [SCRIPT執行 #{st.session_state['_script_run_counter']}] "
 
 
 import warroom_core as _wc
+import ledger_stats as _ls   # 模擬倉單一統計口徑（純函式）
 
 # 【R60新增】版本相容性檢查——這個bug已真實發生兩次(ImportError跟
 # determine_signal()缺參數TypeError，且都被ThreadPoolExecutor的except
@@ -6529,6 +6530,10 @@ def _load_bt_rule_panel_data(_conn, role):
     return out
 
 
+if nav_section == "策略回測" and is_admin():
+    from paper_daily import render as _render_daily_review
+    _render_daily_review(SUPABASE_CONN, st)
+
 if nav_section == "策略回測":
     with st.expander("🐉 回測驗證規則（穿山惡龍＋爆量回檔＋營收動能＋舊評分修復版）：今日掃描／持倉／單檔歷史勝率", expanded=True):
         st.caption("取代「舊評分≥6 做多（實盤勝率 19.8%）」的新進場規則，目前有四條，**出場結構相近**（隔日開盤進場，"
@@ -6737,12 +6742,13 @@ if nav_section == "策略回測":
                 try:
                     # 【2026-10-07】改分頁：PostgREST 單次上限 1000 列，超過會默默少算勝率
                     _wr_rows_all = _wc.sb_fetch_all(lambda: SUPABASE_CONN.table("system_portfolio")
-                              .select("symbol,trade_type,trigger_source,side,status,realized_pnl,realized_roi,entry_price,exit_price")
+                              .select("id,symbol,trade_type,trigger_source,side,status,realized_pnl,realized_roi,entry_price,exit_price,shares,entry_date,exit_date")
                               .eq("status", "closed").order("id"))
-                    # 【2026-10-05】排除舊版「進場即出場」假單（進出價相同、報酬 0），否則做空勝率被低估約 30 個百分點
-                    _wr_rows = [_r for _r in _wr_rows_all if not is_instant_exit_artifact(_r)]
-                    if len(_wr_rows) != len(_wr_rows_all):
-                        st.caption(f"ℹ️ 已排除 {len(_wr_rows_all) - len(_wr_rows)} 筆「進場即出場」假單（進出價相同、報酬 0）。")
+                    # 【R71】統計口徑統一走 ledger_stats：影子單、舊假單、缺損益的列都不進績效
+                    _wr_split = _ls.split(_wr_rows_all)
+                    _wr_rows = _wr_split["performance"]
+                    st.caption(f"ℹ️ 績效母體 {len(_wr_rows)} 筆；另排除影子單 {len(_wr_split['shadow'])}、進場即出場假單 "
+                               f"{len(_wr_split['artifact'])}、缺損益 {len(_wr_split['invalid'])} 筆。")
 
                     # 【R98續139新增，總指揮官指示：隔日沖也要有統計勝率，整合進
                     # 這個既有的勝率報表面板，不要另外做一個獨立面板】隔日沖策略
@@ -6771,36 +6777,12 @@ if nav_section == "策略回測":
                         print(f"[勝率報表] 查詢overnight_flip_positions失敗(不影響波段/當沖"
                               f"既有統計正常顯示)：{_of_e}")
 
-                    if not _wr_rows and not _of_rows:
+                    if not _wr_rows_all and not _of_rows:
                         st.caption("目前沒有任何已平倉/已出場的紀錄可供統計（勝率報表只計算"
                                   "已結束的交易，持倉中的部位不計入）。")
                     else:
-                        # 【R97新增】自動 vs 人工的判斷依據：trigger_source開頭是'scheduler_'
-                        # 的是系統自動觸發（scheduler_signal=波段自動選股、
-                        # scheduler_intraday=當沖自動執行），其餘（含None/空字串，代表
-                        # 手動在網頁版操作或早期沒有這個欄位的舊資料）一律歸類「人工」。
-                        def _classify_trigger(ts):
-                            # 【R97修復】stage_signal寫入的是"scheduler"（沒有底線），
-                            # stage_intraday_execute寫入的是"scheduler_intraday"——
-                            # 兩種格式不一致，原本只判斷"scheduler_"開頭會漏判
-                            # "scheduler"這個值，把波段自動選股誤歸類成人工。
-                            # 改成只要以"scheduler"開頭就算自動，涵蓋兩種格式。
-                            return "自動" if (str(ts or "").startswith("scheduler") or str(ts or "") == "bt_rule") else "人工"
-
+                        _report_rows = _ls.report_rows(_wr_rows_all)
                         _stats = {}
-                        for r in _wr_rows:
-                            _tt = r.get("trade_type") or "swing"
-                            _trig = _classify_trigger(r.get("trigger_source"))
-                            _key = (_tt, _trig)
-                            _s = _stats.setdefault(_key, {"count": 0, "win": 0, "pnl_sum": 0.0, "roi_sum": 0.0})
-                            _s["count"] += 1
-                            _pnl = r.get("realized_pnl") or 0
-                            _roi = r.get("realized_roi") or 0
-                            if _pnl > 0:
-                                _s["win"] += 1
-                            _s["pnl_sum"] += _pnl
-                            _s["roi_sum"] += _roi
-
                         # 隔日沖併入同一份_stats，用固定的("overnight_flip","自動")
                         # 當key，模式標籤在下面組報表時對應成'隔日沖'。
                         for r in _of_rows:
@@ -6814,18 +6796,13 @@ if nav_section == "策略回測":
                             _s["pnl_sum"] += _pnl
                             _s["roi_sum"] += _roi
 
-                        _mode_label = {"swing": "波段(舊規則)", "swing_bt": "回測規則(穿山惡龍/爆量回檔)", "intraday": "當沖", "intraday_shadow": "當沖影子單(短線動能，不計績效)", "overnight_flip": "隔日沖"}
-                        _report_rows = []
-                        for (tt, trig), s in sorted(_stats.items()):
-                            _win_rate = round(s["win"] / s["count"] * 100, 1) if s["count"] else 0
-                            _avg_roi = round(s["roi_sum"] / s["count"], 2) if s["count"] else 0
+                        for s in _stats.values():
                             _report_rows.append({
-                                '模式': _mode_label.get(tt, tt),
-                                '觸發方式': trig,
-                                '筆數': s["count"],
-                                '勝率': f"{_win_rate}%",
-                                '平均報酬率': f"{_avg_roi:+.2f}%",
-                                '損益加總': round(s["pnl_sum"], 0),
+                                '類別': "隔日沖做多", '觸發方式': "自動", '筆數': s["count"],
+                                '勝率%': round(s["win"] / s["count"] * 100, 2), '平均報酬%': round(s["roi_sum"] / s["count"], 2),
+                                '損益': round(s["pnl_sum"], 0), '損益口徑': "已扣成本",
+                                '扣成本勝率%': round(s["win"] / s["count"] * 100, 2), '扣成本平均報酬%': round(s["roi_sum"] / s["count"], 2),
+                                '扣成本損益': round(s["pnl_sum"], 0),
                             })
                         st.dataframe(pd.DataFrame(_report_rows), width="stretch", hide_index=True)
                         # 【10/6】勝率改依族群計算（做多／做空分開，不混全體市場）
@@ -6835,8 +6812,9 @@ if nav_section == "策略回測":
                             st.dataframe(_style_pnl_columns(pd.DataFrame(_sec_tbl), ['平均報酬%']), width="stretch", hide_index=True)
                             st.caption("各族群樣本多半很少（⚠️太少＝不足10筆）；較可靠的族群勝率請看『系統模擬倉績效 → 依族群看勝率』的近2年回測參考。")
                         _caption = (f"統計範圍：波段/當沖已平倉紀錄共 {len(_wr_rows)} 筆"
-                                  f"+ 隔日沖已出場紀錄共 {len(_of_rows)} 筆。「自動」指"
-                                  "trigger_source以scheduler_開頭的紀錄（波段自動選股/當沖自動執行）"
+                                  f"+ 隔日沖已出場紀錄共 {len(_of_rows)} 筆。舊波段與當沖的帳面損益未扣成本、新波段已扣，"
+                                  "跨類別請比『扣成本』欄（推估，未含最低手續費與實際借券費）。「自動」指"
+                                  "trigger_source為scheduler或bt_rule的紀錄（波段自動選股/當沖自動執行/回測規則）"
                                   "，隔日沖目前全部都是排程自動進出場；"
                                   "「人工」涵蓋網頁版手動操作，以及R97之前沒有這個欄位的舊資料"
                                   "（無法區分是否為人工，保守歸類人工）。樣本數過少時（例如個位數）"
@@ -6880,7 +6858,7 @@ if nav_section == "策略回測":
             else:
                 try:
                     _bt_rows = _wc.sb_fetch_all(lambda: SUPABASE_CONN.table("system_portfolio")
-                              .select("symbol,side,trade_type,trigger_source,entry_date,exit_date,"
+                              .select("id,symbol,side,trade_type,trigger_source,entry_date,exit_date,entry_price,exit_price,shares,status,"
                                      "realized_pnl,realized_roi")
                               .eq("status", "closed").order("id"))
                 except Exception as _bt_e:
@@ -6890,24 +6868,22 @@ if nav_section == "策略回測":
                 if not _bt_rows:
                     st.info("目前沒有已平倉交易紀錄可供回測。")
                 else:
-                    def _bt_classify_trigger(ts):
-                        return "自動" if (str(ts or "").startswith("scheduler") or str(ts or "") == "bt_rule") else "人工"
-
                     # 篩選器——跟上面勝率報表用同一套分類邏輯，維度一致不會讓總指揮官
                     # 看到兩邊數字對不上而困惑
                     _bt_f1, _bt_f2, _bt_f3 = st.columns(3)
                     with _bt_f1:
-                        _bt_type_filter = st.selectbox("模式", ["全部", "回測規則", "波段", "當沖"], key="bt_type_filter")
+                        _bt_type_filter = st.selectbox("模式", ["全部", "回測規則", "波段", "當沖", "當沖影子單"], key="bt_type_filter")
                     with _bt_f2:
-                        _bt_trig_filter = st.selectbox("觸發方式", ["全部", "自動", "人工"], key="bt_trig_filter")
+                        _bt_trig_filter = st.selectbox("觸發方式", ["全部", "自動", "人工", "手動測試"], key="bt_trig_filter")
                     with _bt_f3:
                         _bt_side_filter = st.selectbox("方向", ["全部", "做多", "做空"], key="bt_side_filter")
 
+                    # 【R71】影子單原本被算進「當沖」；改由 ledger_stats 分類，只有明確選「當沖影子單」才看得到
+                    _bt_split = _ls.split(_bt_rows)
                     _bt_filtered = []
-                    for r in _bt_rows:
-                        _tt_raw = r.get("trade_type") or "swing"
-                        _tt = "回測規則" if _tt_raw == "swing_bt" else ("波段" if _tt_raw == "swing" else "當沖")
-                        _trig = _bt_classify_trigger(r.get("trigger_source"))
+                    for r in _bt_split["shadow" if _bt_type_filter == "當沖影子單" else "performance"]:
+                        _tt = {"舊波段": "波段", "新波段": "回測規則"}.get(_ls.KIND.get(_ls.kind(r)), _ls.KIND.get(_ls.kind(r), "未知"))
+                        _trig = _ls.trigger(r.get("trigger_source"))
                         _side = "做多" if r.get("side") == "long" else "做空"
                         if _bt_type_filter != "全部" and _tt != _bt_type_filter:
                             continue
@@ -6925,8 +6901,6 @@ if nav_section == "策略回測":
                         _bt_filtered.sort(key=lambda r: r.get("exit_date") or r.get("entry_date") or "")
 
                         _cum_pnl = 0.0
-                        _peak = 0.0
-                        _max_drawdown = 0.0
                         _equity_curve = []
                         _wins = 0
                         _gross_profit = 0.0
@@ -6934,9 +6908,6 @@ if nav_section == "策略回測":
                         for r in _bt_filtered:
                             _pnl = float(r.get("realized_pnl") or 0)
                             _cum_pnl += _pnl
-                            _peak = max(_peak, _cum_pnl)
-                            _dd = _peak - _cum_pnl
-                            _max_drawdown = max(_max_drawdown, _dd)
                             _equity_curve.append({
                                 "date": r.get("exit_date") or r.get("entry_date"),
                                 "symbol": r.get("symbol"), "cum_pnl": _cum_pnl, "pnl": _pnl,
@@ -6947,6 +6918,8 @@ if nav_section == "策略回測":
                             elif _pnl < 0:
                                 _gross_loss += abs(_pnl)
 
+                        _day_curve, _max_drawdown = _ls.daily_curve(_bt_filtered)   # 同日先加總，回撤不受同日排序影響
+                        _bt_sum = _ls.summarize(_bt_filtered)
                         _n = len(_bt_filtered)
                         _win_rate = _wins / _n * 100 if _n else 0
                         _profit_factor = (_gross_profit / _gross_loss) if _gross_loss > 0 else float("inf")
@@ -6956,13 +6929,15 @@ if nav_section == "策略回測":
                         _bt_m2.metric("勝率", f"{_win_rate:.1f}%")
                         _bt_m3.metric("獲利因子", f"{_profit_factor:.2f}" if _profit_factor != float("inf") else "∞")
                         _bt_m4.metric("最大回撤", f"{-_max_drawdown:,.0f}")
+                        st.caption(f"損益口徑：{_ls.fee_label(_bt_filtered)}｜推估扣成本後：勝率 {_bt_sum['扣成本勝率%']}%、損益 {_bt_sum['扣成本損益']:+,.0f} 元"
+                                   if _bt_sum['扣成本損益'] is not None else "扣成本後損益無法計算（含未知類別或缺股數）")
                         st.caption(f"共{_n}筆已平倉交易。獲利因子=總獲利÷總虧損，>1代表整體是賺的，"
                                   "數字越大代表賺賠比越健康。最大回撤=權益曲線從波峰回落的最大金額。")
 
                         try:
                             import plotly.graph_objects as go
-                            _dates = [e["date"] for e in _equity_curve]
-                            _cums = [e["cum_pnl"] for e in _equity_curve]
+                            _dates = [e["date"] for e in _day_curve]
+                            _cums = [e["cum_pnl"] for e in _day_curve]
                             _fig = go.Figure()
                             _fig.add_trace(go.Scatter(x=_dates, y=_cums, mode="lines+markers",
                                                      name="累積損益", line=dict(color="#2979ff", width=2)))
@@ -7651,16 +7626,19 @@ if nav_section == "策略回測":
             _stats = get_system_portfolio_stats()
             st.markdown("**📊 系統模擬倉績效（已實現）**")
             _perf_df = pd.DataFrame([
-                {'方向': '🔴 做多（舊評分規則）', **_stats['long_closed']},
-                {'方向': '🔵 做空', **_stats['short_closed']},
-                {'方向': '🐉 做多（回測規則合計，已扣成本）', **_stats.get('bt_closed', {'筆數': 0, '勝率%': None, '平均報酬%': None, '總損益': 0})},
+                {'類別': k, **{x: v[x] for x in ('筆數', '勝率%', '平均報酬%')}, '總損益': v['損益'], '損益口徑': v['口徑'],
+                 '扣成本勝率%': v['扣成本勝率%'], '扣成本損益': v['扣成本損益']} for k, v in _stats['buckets'].items()
             ])
-            st.dataframe(_style_pnl_columns(_perf_df, ['平均報酬%', '總損益']),
+            st.dataframe(_style_pnl_columns(_perf_df, ['平均報酬%', '總損益', '扣成本損益'] if len(_perf_df) else []),
                          width="stretch", hide_index=True)
             render_sector_winrate_panel(_stats.get('by_sector') or {}, get_sector_winrate_ref())
-            st.caption("※ 模擬倉損益＝(出場價−進場價)×張數×1000，**未扣手續費與證交稅**（現股來回約 0.3%～0.6%，"
-                       "當沖證交稅減半）。「平均報酬%」是各筆報酬率的平均，不是帳戶淨值；"
+            st.caption("※ 舊波段與當沖的損益＝(出場價−進場價)×張數×1000，**未扣手續費與證交稅**；新波段（回測規則）已扣 0.585%。"
+                       "『扣成本』欄把各類別換到同一口徑（舊波段做多 0.585%、做空 0.685%、當沖 0.435%，推估）。「平均報酬%」是各筆報酬率的平均，不是帳戶淨值；"
                        "排程紀錄裡的「模擬倉累計損益」才是 NT$ 金額加總。")
+            if not _stats.get('closed_loaded', True):
+                st.warning("已平倉紀錄讀取失敗，以上績效不完整，請稍後重試。")
+            if _stats.get('shadow_count'):
+                st.caption(f"👻 當沖影子單 {_stats['shadow_count']} 筆只供觀察，不列入上表。")
             if _stats.get('artifact_count'):
                 st.caption(f"ℹ️ 已排除 {_stats['artifact_count']} 筆舊版「進場即出場」假單（進出價相同、報酬 0；做空 "
                            f"{_stats.get('artifact_short', 0)}、做多 {_stats.get('artifact_long', 0)}）——它們不是真實交易，"
@@ -7680,11 +7658,12 @@ if nav_section == "策略回測":
                         _rows = [r for r in _rows if r.get('side') == 'short']
                     _detail_df = pd.DataFrame([{
                         '方向': '🔴做多' if r.get('side') == 'long' else '🔵做空',
+                        '類別': _ls.bucket(r),
                         '代號': r.get('symbol'),
                         '名稱': (TW_STOCK_NAMES.get(r.get('symbol'))
                                 or (r.get('name') if r.get('name') != r.get('symbol') else None)
                                 or r.get('symbol')),
-                        '來源': '🧪手動' if (r.get('trigger_source') or 'manual') == 'manual' else '🤖排程',
+                        '來源': _ls.source_label(r),
                         '進場日': r.get('entry_date'), '進場價': r.get('entry_price'),
                         '出場日': r.get('exit_date'), '出場價': r.get('exit_price'),
                         '損益': r.get('realized_pnl'), '報酬%': r.get('realized_roi'),
@@ -7706,7 +7685,7 @@ if nav_section == "策略回測":
                              or (h.get('name') if h.get('name') != h.get('symbol') else None)
                              or h.get('symbol')),
                     # 【V160 新增】來源：分辨這筆是你手動測試建的，還是 GitHub Actions 排程自動建的。
-                    '來源': '🧪手動' if (h.get('trigger_source') or 'manual') == 'manual' else '🤖排程',
+                    '來源': _ls.source_label(h),
                     '進場日': h.get('entry_date'), '進場價': h.get('entry_price'),
                     '張數': h.get('shares'), '防守線': h.get('def_line'), '停利點': h.get('take_profit'),
                     '選股理由': h.get('select_reason', '—'),
@@ -7750,7 +7729,7 @@ if nav_section == "策略回測":
                                 st.markdown("**已結算紀錄**")
                                 _cl_df = pd.DataFrame([{
                                     '方向': '🔴做多' if r.get('side') == 'long' else '🔵做空',
-                                    '來源': '🧪手動' if (r.get('trigger_source') or 'manual') == 'manual' else '🤖排程',
+                                    '來源': _ls.source_label(r),
                                     '進場日': r.get('entry_date'), '進場價': r.get('entry_price'),
                                     '出場日': r.get('exit_date'), '出場價': r.get('exit_price'),
                                     '損益': r.get('realized_pnl'), '報酬%': r.get('realized_roi'),
@@ -7762,7 +7741,7 @@ if nav_section == "策略回測":
                                 st.markdown("**持倉中**")
                                 st.dataframe(pd.DataFrame([{
                                     '方向': '🔴做多' if r.get('side') == 'long' else '🔵做空',
-                                    '來源': '🧪手動' if (r.get('trigger_source') or 'manual') == 'manual' else '🤖排程',
+                                    '來源': _ls.source_label(r),
                                     '進場日': r.get('entry_date'), '進場價': r.get('entry_price'),
                                     '張數': r.get('shares'), '狀態': r.get('status'),
                                 } for r in _hd]), width="stretch", hide_index=True)
@@ -7888,7 +7867,7 @@ if nav_section == "策略回測":
                                       horizontal=True, key="risk_metrics_source")
             # 同一次重跑只查一次（原本這裡與下面各呼叫一次，每次各自整張表分頁讀取）
             _sys_stats_once = get_system_portfolio_stats()
-            _sys_closed = _sys_stats_once.get('closed', [])
+            _sys_closed = _ls.net_rows(_sys_stats_once.get('closed', []))   # 【R71】統一扣成本口徑，才能與已扣成本的手動交易合併
             _manual_closed = sb_get_manual_trade_log()
 
             if _sample_source == "系統模擬倉":

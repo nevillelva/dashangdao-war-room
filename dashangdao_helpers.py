@@ -50,7 +50,7 @@ from warroom_core import (
     fetch_day_trading_info, fetch_industry_map_raw, fetch_institutional_history,
     fetch_mops_history_df, fetch_pe_history, fetch_revenue_history_lagged,
     fetch_tpex_disposal_stocks, fetch_twse_attention_stocks, fetch_twse_disposal_stocks,
-    safe_float, summarize_filter_backtest, is_instant_exit_artifact,
+    safe_float, summarize_filter_backtest,
     # 【R98續110第四輪新增】
     _parse_holding_level_lower, check_disposal_attention_status,
     fetch_twii_price_history, fetch_twii_regime_history,
@@ -4374,7 +4374,8 @@ def get_symbol_performance(symbol):
                 .eq("symbol", str(symbol).strip()).execute())
     ok, res = _sb_safe(_do)
     rows = res.data if (ok and res is not None and getattr(res, "data", None)) else []
-    closed = [r for r in rows if r.get('status') == 'closed']
+    import ledger_stats as _ls
+    closed = _ls.performance_rows(rows)   # 【R71】影子單、假單不計入單檔績效
     holding = [r for r in rows if r.get('status') in ('holding', 'pending')]
     wins = [r for r in closed if float(r.get('realized_pnl') or 0) > 0]
     total_pnl = sum(float(r.get('realized_pnl') or 0) for r in closed)
@@ -5011,39 +5012,30 @@ def _by_sector_safe(old_closed, bt_closed):
 
 def get_system_portfolio_stats():
     """
-    【V160 A階段】系統模擬倉績效統計：分多空兩組，算已實現勝率/報酬 + 未實現持倉。
-    回傳 dict。
+    系統模擬倉績效統計。口徑集中在 ledger_stats（【R71】原本「做多（舊評分規則）」與「做空」把舊波段、當沖、
+    影子單混在一起；已平倉也沒分頁，超過 1000 列會默默少算）。
     """
+    import ledger_stats as _ls
     holding = sb_get_system_holdings('holding')
-    closed = sb_get_system_holdings('closed')
 
-    def _side_stats(records, side):
-        subset = [r for r in records if r.get('side') == side]
-        if not subset:
-            return {'筆數': 0, '勝率%': None, '平均報酬%': None, '總損益': 0}
-        rois = [float(r.get('realized_roi', 0) or 0) for r in subset]
-        pnls = [float(r.get('realized_pnl', 0) or 0) for r in subset]
-        wins = sum(1 for x in rois if x > 0)
-        return {'筆數': len(subset), '勝率%': round(wins / len(subset) * 100, 1),
-                '平均報酬%': round(sum(rois) / len(rois), 2), '總損益': round(sum(pnls), 0)}
-
-    # 【2026-10-05】排除歷史「進場即出場」假單（進出價相同、報酬 0），只留真實交易做統計
-    _artifacts = [r for r in closed if is_instant_exit_artifact(r)]
-    closed = [r for r in closed if not is_instant_exit_artifact(r)]
-    # 回測規則(swing_bt)獨立成一列，不混進舊規則的「做多」數字（兩者勝率差很多，混在一起會誤導）
-    _old_closed = [r for r in closed if r.get('trade_type') != 'swing_bt']
-    _bt_closed = [r for r in closed if r.get('trade_type') == 'swing_bt']
+    def _do():
+        import warroom_core as _wc_pg
+        return _wc_pg.sb_fetch_all(lambda: SUPABASE_CONN.table("system_portfolio").select("*").eq("status", "closed").order("id"))
+    ok, rows = _sb_safe(_do)
+    parts = _ls.split(rows if ok and rows else [])
+    closed, artifacts = parts["performance"], parts["artifact"]
     return {
-        'artifact_count': len(_artifacts),
-        'artifact_long': sum(1 for r in _artifacts if r.get('side') == 'long'),
-        'artifact_short': sum(1 for r in _artifacts if r.get('side') == 'short'),
-        'long_closed': _side_stats(_old_closed, 'long'),
-        'short_closed': _side_stats(_old_closed, 'short'),
-        'bt_closed': _side_stats(_bt_closed, 'long'),
-        'by_sector': _by_sector_safe(_old_closed, _bt_closed),
+        'closed_loaded': bool(ok),
+        'artifact_count': len(artifacts),
+        'artifact_long': sum(1 for r in artifacts if r.get('side') == 'long'),
+        'artifact_short': sum(1 for r in artifacts if r.get('side') == 'short'),
+        'shadow_count': len(parts["shadow"]),
+        'invalid_count': len(parts["invalid"]),
+        'buckets': {k: dict(_ls.summarize(v), 口徑=_ls.fee_label(v)) for k, v in _ls.by_bucket(closed).items()},
+        'by_sector': _by_sector_safe([r for r in closed if _ls.kind(r) == 'swing'], [r for r in closed if _ls.kind(r) == 'swing_bt']),
         'holding_count': len(holding),
         'holding': holding,
-        'closed': closed,   # 【V160 新增】原始已結算清單，供績效摘要表的細節展開用
+        'closed': closed,   # 績效母體（不含影子單與假單），供明細與風險指標用
     }
 
 
