@@ -8129,7 +8129,7 @@ def fetch_latest_real_eps(symbol, sb, as_of_date=None):
                .eq("symbol", symbol)
                .lte("disclosure_date_est", _as_of)
                .order("quarter_end_date", desc=True)
-               .limit(8).execute())
+               .limit(12).execute())
         rows = []
         for r in res.data or []:
             if r.get('eps') is None or not r.get('disclosure_date_est'):
@@ -8140,16 +8140,8 @@ def fetch_latest_real_eps(symbol, sb, as_of_date=None):
                     continue
             if str(r['disclosure_date_est'])[:10] <= str(_as_of)[:10]:
                 rows.append(r)
-        rows = rows[:4]
-        if not rows:
-            return None
-        ttm_eps = sum(float(r['eps']) for r in rows)
-        return {
-            'ttm_eps': round(ttm_eps, 2),
-            'seasons_used': len(rows),
-            'is_ttm_complete': len(rows) >= 4,
-            'latest_single_eps': float(rows[0]['eps']),
-        }
+        from mops_eps_basis import ttm_from_rows
+        return ttm_from_rows(rows)
     except Exception as e:
         print(f"[fetch_latest_real_eps-診斷] {symbol} 查詢失敗：{type(e).__name__}: {e}")
         return None
@@ -9334,8 +9326,9 @@ def _lookup_point_in_time_ttm_eps(mops_df, signal_date_ts):
         return None, 0
     if eligible.empty:
         return None, 0
-    latest_4 = eligible.sort_values('quarter_end_date').tail(4)
-    return round(float(latest_4['eps'].sum()), 2), len(latest_4)
+    from mops_eps_basis import ttm_from_rows
+    result = ttm_from_rows(eligible.to_dict('records'))
+    return (result['ttm_eps'], result['seasons_used']) if result else (None, 0)
 
 
 def _rev_yoys_asof(rev_hist_df, signal_date_ts, n=6):
