@@ -3310,6 +3310,17 @@ def render_stock_card_ui(c, is_portfolio=False, profit=0, roi=0, ent_p=0):
 # ==============================================================================
 # 八、 SQLite 雙軌籌碼寫入管線
 # ==============================================================================
+@st.cache_data(ttl=3600, show_spinner=False)
+def _mops_season_counts(_conn, role):
+    """【R71】各季檔數 {(民國年, 季): 檔數}，1 小時快取、上傳後清除。原本放在收合的側欄面板裡直接整表讀
+    （約 5.6 萬列＝57 次連續查詢），收合的面板程式照跑，等於管理者每次整頁重跑都付一次。"""
+    counts = {}
+    for r in _wc.sb_fetch_all(lambda: _conn.table("mops_financial_snapshot").select("year_roc,season").order("id")):
+        k = (r.get('year_roc'), r.get('season'))
+        counts[k] = counts.get(k, 0) + 1
+    return counts
+
+
 def process_mops_csv(uploaded_files):
     """
     【R98續33新增，總指揮官方向：MOPS財報自助上傳】跟process_twse_csv()
@@ -3423,6 +3434,7 @@ def process_mops_csv(uploaded_files):
         for e in write_errors:
             st.warning(f"⚠️ {e}")
     if total_rows > 0:
+        _mops_season_counts.clear()   # 剛寫入，季度統計要重算
         # 【R98續34修復，總指揮官反映「上傳完不知道存到哪一季」】原本
         # 只顯示筆數+成功，沒有明確講是哪一年哪一季——這裡從實際寫入的
         # 資料算出真正涵蓋的季度(可能不只一季，理論上一次可以混合上傳
@@ -3884,6 +3896,7 @@ try:
 except Exception as _e:
     print(f"[浮動說明] JS 安裝失敗（只剩 CSS 備援）：{type(_e).__name__}")
 
+import ui_hub as _uh
 with st.sidebar:
     st.markdown("<h2 style='color:#f1c40f; text-align:center;'>⚙️ 戰略控制台</h2>", unsafe_allow_html=True)
     # 【2026-10-12｜FinMind 使用條款要求標示來源 https://finmind.github.io/llms.txt 、https://finmind.github.io/Disclaimer/】
@@ -3912,11 +3925,12 @@ with st.sidebar:
     st.markdown("---")
     nav_section = st.radio(
         "📍 主畫面顯示",
-        ["🔴 盤中作戰", "📊 策略回測", "📖 情報覆盤", "💰 ETF月配", "📰 早盤情報"],
+        _uh.nav_options(["🔴 盤中作戰", "📊 策略回測", "📖 情報覆盤", "💰 ETF月配", "📰 早盤情報"], is_admin()),
         key="main_nav_section",
         help="只渲染選中的分類，其他分類的查詢/運算完全不執行，"
              "切換分類不會影響雷達/持倉/設定等已儲存的資料。")
     nav_section = nav_section[2:]   # 去掉前面的emoji，跟下面各區塊的if判斷字串一致
+    nav_section = _uh.enter(nav_section, is_admin())   # 【R71】整合入口（預設關閉，原樣返回）
     st.markdown("---")
 
     # 【R96架構調整，見開發歷程.md】拿掉全域「波段/當沖模式」切換，改用
@@ -4869,16 +4883,12 @@ with st.sidebar:
                 st.caption("Supabase未連線，無法查詢。")
             else:
                 try:
-                    _mops_all_rows = _sb_fetch_all("mops_financial_snapshot")
-                    if not _mops_all_rows:
+                    _mops_counts = _mops_season_counts(SUPABASE_CONN, is_admin())
+                    if not _mops_counts:
                         st.caption("目前資料庫裡還沒有任何MOPS財報資料。")
                     else:
                         _season_names2 = {1: '第一季', 2: '第二季', 3: '第三季', 4: '第四季'}
-                        _mops_season_counts = {}
-                        for _r in _mops_all_rows:
-                            _key = (_r.get('year_roc'), _r.get('season'))
-                            _mops_season_counts[_key] = _mops_season_counts.get(_key, 0) + 1
-                        for (_yr, _sn), _cnt in sorted(_mops_season_counts.items(), reverse=True):
+                        for (_yr, _sn), _cnt in sorted(_mops_counts.items(), reverse=True):
                             st.caption(f"民國{_yr}年{_season_names2.get(_sn, f'第{_sn}季')}：**{_cnt}** 檔")
                 except Exception as _mq_e:
                     st.caption(f"⚠️ 查詢失敗：{_mq_e}")
@@ -5356,7 +5366,12 @@ ADMIN_ONLY_PANELS = frozenset({"lz_d11ee291", "lz_strategy_monitor", "lz_952c4d6
 def _lazy_panel(title, key, default=False):
     if key in ADMIN_ONLY_PANELS and not is_admin():
         return False
-    _on = st.toggle(f"▸ {title}", value=default, key=key)
+    if _uh.active():   # 【R71】整合入口：只畫選中的面板，不再多一層開關
+        _on = _uh.is_selected(key)
+        if _on:
+            st.markdown(f"#### {title}")
+    else:
+        _on = st.toggle(f"▸ {title}", value=default, key=key)
     if _on and not st.session_state.get(f"_lzlog_{key}"):
         # 每個 session 每個面板只記一次「被打開」，累積用量資料，一個月後據此決定哪些面板可以移除（批次寫入，幾乎零成本）
         st.session_state[f"_lzlog_{key}"] = True
@@ -5456,7 +5471,7 @@ st.markdown(f"""<div class='hud-box' style='margin-top:-4px;'>
 # 風格保持一致，但明確用獨立的框線+標題跟總指揮官自己手動查詢的區塊
 # 區隔開)。不放在任何nav_section判斷底下，不管切到哪個分類都看得到，
 # 才符合「傍晚統一看到」的直覺期待。
-if SUPABASE_CONN is not None:
+if SUPABASE_CONN is not None and not _uh.active():   # 【R71】整合入口頁不重複顯示這塊
     try:
         # 【R98續114新增】這個區塊原本沒有nav_section保護、也沒有快取——
         # 跟下面「隔夜自動掃描」在R98續107就已經修過的是同一種問題：
@@ -5850,7 +5865,8 @@ def render_focus_list_panel():
 
 
 try:
-    render_focus_list_panel()
+    if not _uh.active():
+        render_focus_list_panel()
 except Exception as _fl_e:
     print(f"[主戰清單] 顯示失敗：{type(_fl_e).__name__}: {_fl_e}")
 
@@ -5890,7 +5906,8 @@ def render_focus_track_panel():
 
 
 try:
-    render_focus_track_panel()
+    if not _uh.active():
+        render_focus_track_panel()
 except Exception as _ft_e:
     print(f"[主戰清單追蹤] 顯示失敗：{type(_ft_e).__name__}: {_ft_e}")
 
@@ -5900,7 +5917,7 @@ except Exception as _ft_e:
 # 淡藍色/大盤黃色都不同)明確區隔，不管切到哪個nav_section分類都看
 # 得到。時間窗口比照08:50這個更早的cutoff(比nightly_analysis_report
 # 的08:30再晚20分鐘，因為總指揮官原始要求是08:50)。
-if SUPABASE_CONN is not None:
+if SUPABASE_CONN is not None and not _uh.active():   # 【R71】整合入口頁不重複顯示這塊
     try:
         # 【R98續107修復，總指揮官實測反映：改持倉速覽的價格還是卡40秒】
         # 根因追查：這整個隔夜掃描區塊放在主畫面最上層、沒有被任何按鈕
@@ -6502,6 +6519,9 @@ if nav_section == "盤中作戰":
             except Exception as e:
                 st.caption(f"查詢失敗：{e}（可能是尚未執行supabase_migration_r97_intraday_auto_trading.sql建表）")
 
+_uh.render_header(is_admin())   # 【R71】不在整合入口時不畫任何東西
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def _load_bt_rule_panel_data(_conn, role):
     """回測規則面板需要的資料（快取 5 分鐘，避免每次互動都重查）。"""
@@ -6529,7 +6549,7 @@ def _load_bt_rule_panel_data(_conn, role):
     return out
 
 
-if nav_section == "策略回測":
+if nav_section == "策略回測" and not st.session_state.get("_ui_hub"):
     with st.expander("🐉 回測驗證規則（穿山惡龍＋爆量回檔＋營收動能＋舊評分修復版）：今日掃描／持倉／單檔歷史勝率", expanded=True):
         st.caption("取代「舊評分≥6 做多（實盤勝率 19.8%）」的新進場規則，目前有四條，**出場結構相近**（隔日開盤進場，"
                    "停利 12%／停損 15%（④舊評分修復版為 10%）／最長持有 20 日，報酬已扣來回成本 0.585%）：\n"
@@ -6670,7 +6690,7 @@ if nav_section == "策略回測":
                     st.caption(f"載入失敗：{type(_e_sm).__name__}: {_e_sm}")
     _lzf_lz_strategy_monitor()
 
-if nav_section == "策略回測":
+if nav_section == "策略回測" and not st.session_state.get("_ui_hub"):
     with st.expander("📊 單檔歷史勝率（回測規則）— 看這檔股票過去用這套規則表現如何", expanded=False):
         if SUPABASE_CONN is None:
             st.caption("Supabase 未連線，無法查詢。")
