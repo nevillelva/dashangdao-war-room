@@ -7226,6 +7226,12 @@ def fetch_twse_pe_snapshot():
     return out
 
 
+# 【R71】最近一次 sync 的價量到齊狀態，供排程留紀錄：ok／pending（來源還不是當日）／partial（筆數明顯不足，整批退回）
+LAST_SNAPSHOT_PRICE = {}
+PRICE_MIN_COVERAGE = 0.9     # 正常日 98.6%～99.8%（其餘為當日無成交）
+_PRICE_COVERAGE_MIN_BASE = 100   # 母體太小時比例沒有意義，不套用
+
+
 def sync_twse_market_snapshot(sb, trade_date=None):
     """
     【R97續5新增，R97續6擴充月營收，R97續9擴充每日價量】排程端每個交易日
@@ -7261,6 +7267,17 @@ def sync_twse_market_snapshot(sb, trade_date=None):
               f"（可能非交易日），本次不寫入。")
         return 0
 
+    # 【R71】價量守門：缺太多就整批退回（不覆蓋既有值），並留下狀態讓呼叫端記錄、之後由 close_backfill 重試
+    base = len(set(pe.keys()) | set(price_value.keys()))
+    price_status = "ok" if price_value else "pending"
+    if price_value and base >= _PRICE_COVERAGE_MIN_BASE and len(price_value) < base * PRICE_MIN_COVERAGE:
+        price_status = "partial"
+    LAST_SNAPSHOT_PRICE.clear()
+    LAST_SNAPSHOT_PRICE.update({"date": trade_date, "status": price_status, "priced": len(price_value), "total": len(all_symbols)})
+    if price_status == "partial":
+        print(f"[sync_twse_market_snapshot] {trade_date} 價量只有 {len(price_value)}/{base} 檔，視為未到齊，本次不寫價量")
+        price_value = {}
+
     rows = []
     for sym in all_symbols:
         t86_row = t86.get(sym, {})
@@ -7288,26 +7305,29 @@ def sync_twse_market_snapshot(sb, trade_date=None):
             "source": "twse_official",
         })
         # 【2026-10-14】OpenAPI 價量只有最新交易日；日期不符時 price_value 為空，這時不能把 close/value/volume 以 None 寫進去
-        # （會蓋掉 close_backfill 已補好的值，10/9~10/13 就是這樣整批變空）。整批都沒有價量時三個欄位直接不放進 payload。
-        if price_value:
+        # （會蓋掉 close_backfill 已補好的值，10/9~10/13 就是這樣整批變空）。
+        # 【R71】改為逐檔判斷：這一檔沒有價量就不放三個欄位，既有有效值不會被 None 蓋掉。
+        if pv_row:
             rows[-1].update({"close_price": pv_row.get("close"), "trading_value": pv_row.get("trading_value"),
                              "trading_volume": pv_row.get("trading_volume")})
 
     # 分批寫入，避免單次upsert payload過大
+    # 【R71】有價量／無價量要分開送：同一批的欄位會取聯集，混在一起時缺欄位的列仍會被寫成 NULL。
     CHUNK = 500
     written = 0
-    for i in range(0, len(rows), CHUNK):
-        chunk = rows[i:i + CHUNK]
+    chunks = [part[i:i + CHUNK] for part in ([r for r in rows if "close_price" in r], [r for r in rows if "close_price" not in r])
+              for i in range(0, len(part), CHUNK)]
+    for i, chunk in enumerate(chunks):
         try:
             sb.table("twse_market_snapshot").upsert(
                 chunk, on_conflict="trade_date,symbol").execute()
             written += len(chunk)
         except Exception as e:
-            print(f"[sync_twse_market_snapshot] 第{i}-{i+len(chunk)}筆寫入失敗："
+            print(f"[sync_twse_market_snapshot] 第{i + 1}批（{len(chunk)}筆）寫入失敗："
                   f"{type(e).__name__}: {e}")
     print(f"[sync_twse_market_snapshot] {trade_date} 全市場快照同步完成，"
           f"共{written}/{len(rows)}檔（法人{len(t86)}檔／融資{len(margin)}檔／"
-          f"本益比{len(pe)}檔／營收{len(revenue)}檔／價量{len(price_value)}檔）")
+          f"本益比{len(pe)}檔／營收{len(revenue)}檔／價量{len(price_value)}檔／價量狀態 {price_status}）")
     return written
 
 
@@ -7621,7 +7641,9 @@ def fetch_twse_daily_price_value_snapshot(trade_date_yyyymmdd):
     回傳：{symbol: {'close': .., 'trading_value': .., 'trading_volume': ..}}
     """
     # 【2026-10-12】改用證交所 OpenAPI STOCK_DAY_ALL（政府資料開放授權）；原 www MI_INDEX 直連違反使用條款第6條。
-    # OpenAPI 只有最新交易日：回應日期與要求日期不同時回空（不誤植日期）。本函式在 stage_signal（台北 22:00）呼叫，屆時已更新。
+    # OpenAPI 只有最新交易日：回應日期與要求日期不同時回空（不誤植日期）。
+    # 【R71 實測更正】本函式在 stage_signal（台北 22:00）呼叫時來源「尚未」更新（2026-12-22 的檔案到隔日 05:20 才發布），
+    # 當日價量由隔日 05:30 早盤的 close_backfill 補寫。
     # 實證：2026-10-08 收盤價 1,083 檔總和與既有快照完全相同；規則（無收盤價整筆略過、只留一般股票）不變。
     import twse_openapi as _to
     want = f"{trade_date_yyyymmdd[:4]}-{trade_date_yyyymmdd[4:6]}-{trade_date_yyyymmdd[6:8]}"

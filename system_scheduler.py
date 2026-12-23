@@ -8147,7 +8147,28 @@ def _premarket_dry_report(sb, run_id, out):
         print(f"[{run_id}] 寫入 dry-run 報告失敗：{type(e).__name__}")
 
 
-def run_close_backfill(sb, tag=""):
+def _check_snapshot_price(sb, res, tag="", alert=False):
+    """【R71】確認「前一個交易日」的收盤價真的到齊，留 system_run_log；alert=True（當天最後一次重試）仍缺才推播。
+    只讀快照、只寫執行紀錄；失敗不影響主流程。"""
+    try:
+        import close_backfill as _cb
+        now = datetime.now(TAIPEI_TZ)
+        prev = _prev_trading_day(now.date())
+        if not prev:
+            return None
+        cov = _cb.coverage(sb, prev.strftime("%Y-%m-%d"))
+        note = f"{cov['date']} 收盤價 {cov['priced']}/{cov['total']} 檔；回補{tag}={res.get('status')}（來源日期 {res.get('date', '-')}）"
+        _log_stage_run(sb, "close_backfill", now.strftime("%Y-%m-%d"), cov["priced"], res.get("written") or 0,
+                       "normal" if cov["ok"] else "warning", note)
+        if alert and not cov["ok"]:
+            notify_telegram(f"⚠️ 前一交易日收盤價未到齊：{note}。需要前一日收盤價的項目今天會改用更早的資料，請留意。")
+        return cov
+    except Exception as e:  # noqa: BLE001
+        print(f"[收盤價到齊檢查{tag}] 失敗（不影響主流程）：{type(e).__name__}")
+        return None
+
+
+def run_close_backfill(sb, tag="", alert=False):
     """【2026-10-14】收盤價回補（見 close_backfill.py）。證交所 OpenAPI 只有最新交易日，22:00 選股同步時常常還沒更新，
     所以在多個時點（早盤、選股前）補寫「最新資料日」缺的收盤價。任何失敗只記一行，不影響主流程。"""
     try:
@@ -8166,10 +8187,11 @@ def run_close_backfill(sb, tag=""):
         res = _cb.backfill_latest(sb, _fetch, datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d"), _td)
         print(f"[收盤價回補{tag}] {res.get('status')} 日期={res.get('date', '-')} 寫入={res.get('written', 0)}"
               + (f" 原因={res.get('reason')}" if res.get("reason") else ""))
-        return res
     except Exception as e:  # noqa: BLE001
         print(f"[收盤價回補{tag}] 失敗（不影響主流程）：{type(e).__name__}")
-        return {"status": "error"}
+        res = {"status": "error"}
+    _check_snapshot_price(sb, res, tag, alert)
+    return res
 
 
 def stage_premarket_brief(sb):
@@ -8206,6 +8228,8 @@ def stage_premarket_supplement(sb):
     run_date = datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d")
     dry = os.environ.get("PREMARKET_DRY", "").strip() in ("1", "true", "yes")
     _PM_SB[0] = sb
+    if not dry:
+        run_close_backfill(sb, "-早盤補充", alert=True)   # 【R71】05:30 來源可能還沒更新（例：2026-12-17、10/29），開盤前再補一次；仍缺就推播
     out = _pms.run_supplement(sb, _premarket_deps(), dry=dry)
     print(f"[早盤補充] status={out.get('status')} 新增事件={out.get('n_new_events')} 個股={out.get('n_picks')} 新新聞={out.get('n_fresh_news')}")
     if dry:
@@ -8537,7 +8561,11 @@ def stage_signal(sb):
     run_close_backfill(sb, "-選股前")      # 【2026-10-14】先補前幾天缺的收盤價（OpenAPI 只有最新交易日）
     try:
         if is_trading_day(datetime.strptime(run_date, "%Y-%m-%d").replace(tzinfo=TAIPEI_TZ)):
-            sync_twse_market_snapshot(sb, trade_date=run_date)
+            _n_snap = sync_twse_market_snapshot(sb, trade_date=run_date)
+            _ps = dict(_wc.LAST_SNAPSHOT_PRICE)      # 【R71】價量沒到齊不算成功：留 pending，隔日 05:30／08:00 由 close_backfill 補
+            _log_stage_run(sb, "snapshot_price_sync", run_date, _ps.get("priced") or 0, _n_snap or 0,
+                           "normal" if _ps.get("status") == "ok" else "pending",
+                           f"{run_date} 價量狀態={_ps.get('status', 'none')} {_ps.get('priced', 0)}/{_ps.get('total', 0)} 檔")
         else:      # 【2026-10-14】休市日（如 10/9 國慶補假）同步會把前一天的 PE／融資／營收標成休市日，造成假的一日
             print(f"[stage_signal] {run_date} 休市，不同步全市場快照")
     except Exception as e:
