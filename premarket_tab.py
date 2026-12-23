@@ -121,13 +121,13 @@ def filter_picks(picks, mode):
 # ------------------------------------------------------------------ 讀取
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _load_dates(_sb):
+def _load_dates(_sb, role=None):
     r = _sb.table("premarket_brief").select("brief_date,status,sent_at").order("brief_date", desc=True).limit(40).execute().data or []
     return r
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _load_brief(_sb, d):
+def _load_brief(_sb, d, role=None):
     r = _sb.table("premarket_brief").select("*").eq("brief_date", d).limit(1).execute().data or []
     return r[0] if r else None
 
@@ -196,7 +196,7 @@ def render_premarket_tab(sb):
     st.caption("每個交易日 05:30 產生（證交所重大訊息檔約 05:24 更新）、08:00 補充；同步推播到 Telegram。"
                "事件分類是**規則判斷**，AI 只負責把公告原文整理成白話，不能新增事實。僅供自己研究參考，**不是投資建議，戰情室沒有下單功能**。")
     try:
-        dates = _load_dates(sb)
+        dates = _load_dates(sb, st.session_state.get("user_role"))
     except Exception as e:  # noqa: BLE001
         st.error(f"讀取失敗：{type(e).__name__}: {e}（表是否已建立？）")
         return
@@ -207,7 +207,7 @@ def render_premarket_tab(sb):
     labels = [f"{d['brief_date']}（{'已推播' if d.get('sent_at') else d.get('status') or '—'}）" for d in dates]
     idx = st.selectbox("日期", range(len(dates)), format_func=lambda i: labels[i], key="pm_date")
     day = dates[idx]["brief_date"]
-    row = _load_brief(sb, day)
+    row = _load_brief(sb, day, st.session_state.get("user_role"))
     if not row:
         st.warning("該日沒有資料")
         return

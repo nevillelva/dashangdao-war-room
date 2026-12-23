@@ -237,7 +237,7 @@ from dashangdao_helpers import (
     # 【R98續110第九輪，含session_state讀寫但不畫UI的函式】
     _compute_bs_diff_for_web, _find_secret_anywhere, _get_financial_risk_score_for_web,
     _init_supabase, attach_live_quotes, detect_intraday_anomalies, get_active_fm_token,
-    get_nim_models, hydrate_state_from_cloud, init_session_state, is_admin,
+    get_nim_models, hydrate_state_from_cloud, init_session_state, is_admin, scrub_private_session,
     load_and_isolate_db, save_local_db_isolated,
 )
 
@@ -783,6 +783,7 @@ def require_login():
             if _decision == _lg.DECISION_ALLOW_ADMIN:
                 st.session_state['authenticated'] = True
                 st.session_state['user_role'] = 'admin'
+                load_and_isolate_db()   # 【R65】登入後才讀本機存檔，再由雲端狀態覆蓋
                 # 登入成功當下，從雲端灌一次狀態（跨裝置一致）
                 hydrated = hydrate_state_from_cloud()
                 st.session_state['cloud_hydrated'] = hydrated
@@ -3436,6 +3437,8 @@ def process_mops_csv(uploaded_files):
 
 
 def process_twse_csv(uploaded_files):
+    if not is_admin():
+        return
     success_files, total_rows = 0, 0
     for file_bytes in uploaded_files:
         raw_bytes = file_bytes.getvalue()
@@ -3509,6 +3512,8 @@ def sync_single_stock_finmind(code, progress_cb=None):
     各自完成時回報一次百分比，UI端就能畫真正的0~100%進度條，不再只是乾等。
     沒傳progress_cb時完全不影響原本行為。
     """
+    if not is_admin():
+        return False, "唯讀帳號不可同步資料"
     def _report(pct, label):
         if progress_cb:
             try:
@@ -3870,6 +3875,9 @@ st.markdown("<style>" + _ui_tt.TOOLTIP_CSS + "</style>", unsafe_allow_html=True)
 
 # 【V160 第二階段】登入牆：未通過驗證前，擋住後續所有 UI（側邊欄、主畫面）
 require_login()
+scrub_private_session()   # 【2026-12-23】唯讀 session 清掉持倉等私人資料
+if not is_admin():
+    st.sidebar.caption("🔒 唯讀帳號：只提供公開行情與市場分析；持倉、交易、模擬倉績效、歷史回測與系統運維資訊不顯示。")
 try:
     import streamlit.components.v1 as _stc
     _stc.html("<script>" + _ui_tt.TOOLTIP_JS + "</script>", height=0)
@@ -3928,7 +3936,7 @@ with st.sidebar:
 
     # 【V160 新增】登出按鈕（總指揮官回報找不到登出功能）
     if st.button("🚪 登出", width="stretch"):
-        st.session_state['authenticated'] = False
+        st.session_state.clear()   # 【2026-12-23】整個清空，避免下一位登入者看到殘留資料
         st.rerun()
 
     # 【R59新增】雲端還原狀態——把「這次登入有沒有從雲端讀回持倉/雷達」
@@ -3965,80 +3973,81 @@ with st.sidebar:
                "ⓘ 只會抓持倉+雷達清單，不是全市場"
                "<span class='m-tooltiptext'>只抓你關心的：持倉+雷達清單，不是全市場，"
                "避免燒光免費額度。</span></span>", unsafe_allow_html=True)
-    with st.expander("📊 補跑今日券商分點", expanded=False):
-        st.caption("只抓你的持倉+雷達清單（通常幾十檔，遠低於HiStock的限流門檻，"
-                   "可一次抓完、每天穩定更新）。已實測全市場1078檔會一直撞限流"
-                   "（連續抓~35檔就開始失敗），所以改成只抓真正會看分點的那幾檔。"
-                   "**分頁必須保持開啟**——關掉或斷線會中斷，但已抓到的不會作廢，"
-                   "下次點擊只補「今天還缺的」，不會從頭重來。")
-        # 見前一輪(續13)的教訓：expander內的網路/DB查詢一律用按鈕觸發+
-        # session_state快取包住，不能一進到這段程式碼就無條件執行。
-        if st.button("🔍 查詢目前進度（今天已抓幾檔）", key="bf_check_progress_btn"):
-            with st.spinner("查詢股票池與目前進度中..."):
-                # 【R95續22】改方向二：股票池從get_scan_pool_ordered()(全市場)
-                # 換成「持倉+雷達清單」——這兩個清單就是使用者真正關心的股票，
-                # 數量遠低於限流門檻。用set去重、排序後當這次的抓取範圍。
-                _bf_pool = sorted(set(list(st.session_state.get('portfolio', {}).keys())
-                                      + list(st.session_state.get('pinned_stocks', {}).keys())))
-                _bf_done, _bf_remaining = get_todays_broker_flow_progress(_bf_pool)
-                st.session_state['bf_pool'] = _bf_pool
-                st.session_state['bf_remaining'] = _bf_remaining
-                st.session_state['bf_done_count'] = len(_bf_done)
+    if is_admin():   # 【R65】內部運維只給管理者
+        with st.expander("📊 補跑今日券商分點", expanded=False):
+            st.caption("只抓你的持倉+雷達清單（通常幾十檔，遠低於HiStock的限流門檻，"
+                       "可一次抓完、每天穩定更新）。已實測全市場1078檔會一直撞限流"
+                       "（連續抓~35檔就開始失敗），所以改成只抓真正會看分點的那幾檔。"
+                       "**分頁必須保持開啟**——關掉或斷線會中斷，但已抓到的不會作廢，"
+                       "下次點擊只補「今天還缺的」，不會從頭重來。")
+            # 見前一輪(續13)的教訓：expander內的網路/DB查詢一律用按鈕觸發+
+            # session_state快取包住，不能一進到這段程式碼就無條件執行。
+            if st.button("🔍 查詢目前進度（今天已抓幾檔）", key="bf_check_progress_btn"):
+                with st.spinner("查詢股票池與目前進度中..."):
+                    # 【R95續22】改方向二：股票池從get_scan_pool_ordered()(全市場)
+                    # 換成「持倉+雷達清單」——這兩個清單就是使用者真正關心的股票，
+                    # 數量遠低於限流門檻。用set去重、排序後當這次的抓取範圍。
+                    _bf_pool = sorted(set(list(st.session_state.get('portfolio', {}).keys())
+                                          + list(st.session_state.get('pinned_stocks', {}).keys())))
+                    _bf_done, _bf_remaining = get_todays_broker_flow_progress(_bf_pool)
+                    st.session_state['bf_pool'] = _bf_pool
+                    st.session_state['bf_remaining'] = _bf_remaining
+                    st.session_state['bf_done_count'] = len(_bf_done)
 
-        if 'bf_remaining' in st.session_state and not st.session_state.get('bf_pool'):
-            st.warning("你的持倉跟雷達清單目前都是空的，沒有需要抓分點的股票。"
-                      "先把關心的股票加進雷達或持倉，再回來補分點。")
-        elif 'bf_remaining' in st.session_state:
-            _bf_pool = st.session_state['bf_pool']
-            _bf_remaining = st.session_state['bf_remaining']
-            st.info(f"你的持倉+雷達清單共 {len(_bf_pool)} 檔，今天已抓 {st.session_state['bf_done_count']} 檔、"
-                   f"還缺 {len(_bf_remaining)} 檔。")
-            if _bf_remaining:
-                # 【R95續22】清單通常只有幾十檔可能少於50，slider的min(50)
-                # 會大於max報錯。<=50時不給slider直接抓完，多於50才給slider。
-                if len(_bf_remaining) <= 50:
-                    _bf_batch_size = len(_bf_remaining)
-                    st.caption(f"剩餘 {len(_bf_remaining)} 檔不多，這次會一次抓完。")
-                else:
-                    _bf_batch_size = st.slider("這次最多抓幾檔（抓完可以再點一次繼續抓剩下的）",
-                                               50, len(_bf_remaining),
-                                               min(150, len(_bf_remaining)), 10, key="bf_batch_size")
-                if st.button(f"🚀 開始補跑（最多 {_bf_batch_size} 檔）", key="bf_run_btn",
-                            width="stretch"):
-                    _bf_prog = st.progress(0.0, text="準備開始...")
-
-                    def _bf_cb(done, total, code):
-                        _pct = done / total if total else 0
-                        _bf_prog.progress(min(1.0, _pct), text=f"補跑券商分點中 {done}/{total}（{code}）")
-
-                    _bf_result = sync_broker_flows_batch(_bf_remaining, max_symbols=_bf_batch_size,
-                                                         progress_cb=_bf_cb)
-                    _bf_prog.empty()
-                    # 這批跑完後進度真的變了，清掉快取的查詢結果，逼下次
-                    # 展開時要求重新按查詢——避免顯示過期的剩餘數字。
-                    for _k in ('bf_pool', 'bf_remaining', 'bf_done_count'):
-                        st.session_state.pop(_k, None)
-                    if _bf_result['aborted_early']:
-                        st.warning(f"⚠️ 連續8檔失敗後提早中止（已測{_bf_result['tested_count']}檔，"
-                                  f"成功{_bf_result['ok_count']}檔）。這次連網頁版都開始連續失敗，"
-                                  f"可能是HiStock這次真的整站有狀況，不只是GitHub Actions那邊的問題，"
-                                  f"建議稍後再試。")
+            if 'bf_remaining' in st.session_state and not st.session_state.get('bf_pool'):
+                st.warning("你的持倉跟雷達清單目前都是空的，沒有需要抓分點的股票。"
+                          "先把關心的股票加進雷達或持倉，再回來補分點。")
+            elif 'bf_remaining' in st.session_state:
+                _bf_pool = st.session_state['bf_pool']
+                _bf_remaining = st.session_state['bf_remaining']
+                st.info(f"你的持倉+雷達清單共 {len(_bf_pool)} 檔，今天已抓 {st.session_state['bf_done_count']} 檔、"
+                       f"還缺 {len(_bf_remaining)} 檔。")
+                if _bf_remaining:
+                    # 【R95續22】清單通常只有幾十檔可能少於50，slider的min(50)
+                    # 會大於max報錯。<=50時不給slider直接抓完，多於50才給slider。
+                    if len(_bf_remaining) <= 50:
+                        _bf_batch_size = len(_bf_remaining)
+                        st.caption(f"剩餘 {len(_bf_remaining)} 檔不多，這次會一次抓完。")
                     else:
-                        st.success(f"✅ 本批完成：成功 {_bf_result['ok_count']} 檔、"
-                                  f"失敗 {_bf_result['fail_count']} 檔（共測試{_bf_result['tested_count']}檔）。"
-                                  f"還缺 {len(_bf_remaining) - _bf_result['tested_count']} 檔，"
-                                  f"可以再點一次「查詢目前進度」確認、繼續補。")
+                        _bf_batch_size = st.slider("這次最多抓幾檔（抓完可以再點一次繼續抓剩下的）",
+                                                   50, len(_bf_remaining),
+                                                   min(150, len(_bf_remaining)), 10, key="bf_batch_size")
+                    if st.button(f"🚀 開始補跑（最多 {_bf_batch_size} 檔）", key="bf_run_btn",
+                                width="stretch"):
+                        _bf_prog = st.progress(0.0, text="準備開始...")
+
+                        def _bf_cb(done, total, code):
+                            _pct = done / total if total else 0
+                            _bf_prog.progress(min(1.0, _pct), text=f"補跑券商分點中 {done}/{total}（{code}）")
+
+                        _bf_result = sync_broker_flows_batch(_bf_remaining, max_symbols=_bf_batch_size,
+                                                             progress_cb=_bf_cb)
+                        _bf_prog.empty()
+                        # 這批跑完後進度真的變了，清掉快取的查詢結果，逼下次
+                        # 展開時要求重新按查詢——避免顯示過期的剩餘數字。
+                        for _k in ('bf_pool', 'bf_remaining', 'bf_done_count'):
+                            st.session_state.pop(_k, None)
+                        if _bf_result['aborted_early']:
+                            st.warning(f"⚠️ 連續8檔失敗後提早中止（已測{_bf_result['tested_count']}檔，"
+                                      f"成功{_bf_result['ok_count']}檔）。這次連網頁版都開始連續失敗，"
+                                      f"可能是HiStock這次真的整站有狀況，不只是GitHub Actions那邊的問題，"
+                                      f"建議稍後再試。")
+                        else:
+                            st.success(f"✅ 本批完成：成功 {_bf_result['ok_count']} 檔、"
+                                      f"失敗 {_bf_result['fail_count']} 檔（共測試{_bf_result['tested_count']}檔）。"
+                                      f"還缺 {len(_bf_remaining) - _bf_result['tested_count']} 檔，"
+                                      f"可以再點一次「查詢目前進度」確認、繼續補。")
+                else:
+                    st.success("✅ 你關心的股票今天券商分點都抓齊了，不用補跑。")
             else:
-                st.success("✅ 你關心的股票今天券商分點都抓齊了，不用補跑。")
-        else:
-            st.caption("點上面按鈕查詢後才會顯示進度（避免每次頁面重整都自動打API拖慢速度）。")
+                st.caption("點上面按鈕查詢後才會顯示進度（避免每次頁面重整都自動打API拖慢速度）。")
 
     # 【R97續17新增，總指揮官問「平日測試殘留會如何回報、如何刪除」】
     # stage_cleanup_test_residue()對平日資料量異常偏低的(table,trade_date)
     # 組合寫進cleanup_flags表（不敢自動刪，怕誤刪正式資料）。這裡讀出來
     # 顯示成清單，人工看過理由跟筆數後，覺得真的是測試殘留才按按鈕刪，
     # 不用手動改SQL腳本填日期。
-    if SUPABASE_CONN is not None:
+    if SUPABASE_CONN is not None and is_admin():
         # 先查再開 expander：標題直接顯示待確認筆數與最久掛多久，不用點開才知道有東西掛著
         # （實測有項目掛了一個多月都沒人處理，因為摺起來看不到）。
         try:
@@ -4127,7 +4136,7 @@ with st.sidebar:
     # 壞了】run_data_health_checks()寫進data_health_alerts的異常項目，
     # 在這裡呈現成清單——不用等Telegram訊息被滑掉才想起來查，網頁上隨時
     # 看得到目前系統有哪些資料品質警訊還沒處理。
-    if SUPABASE_CONN is not None:
+    if SUPABASE_CONN is not None and is_admin():
         with st.expander("🩺 資料健康監控（自動偵測「有資料但值異常」）", expanded=False):
             st.caption("每天21:40自動檢查關鍵表/欄位——不是看「有沒有資料列」，是看"
                       "「值本身有沒有意義」。這個機制的存在，就是因為法人籌碼欄位曾經"
@@ -4170,73 +4179,75 @@ with st.sidebar:
     # 只顯示「有沒有讀到」的布林狀態，完全不透露任何內容片段，診斷「secrets
     # 有沒有設定成功」這個核心用途還是保留，只是不再洩漏內容本身。
     # 【2026-10-20 老闆：Streamlit secrets 已更新請確認】只顯示「組數」與每組是否被 FinMind 接受，絕不顯示 token 內容。
-    with st.expander("🔍 診斷：FinMind token 組數與是否有效（不顯示內容）", expanded=False):
-        _fm_n = len([t for t in FINMIND_TOKENS if t])
-        st.caption(f"Streamlit secrets 讀到 {_fm_n} 組 FinMind token（應為 3 組）。")
-        if st.button("🔎 逐組實測是否被 FinMind 接受（每組 1 次請求）", key="fm_tok_check_btn"):
-            import finmind_quota as _fq
+    if is_admin():   # 【R65】內部運維只給管理者
+        with st.expander("🔍 診斷：FinMind token 組數與是否有效（不顯示內容）", expanded=False):
+            _fm_n = len([t for t in FINMIND_TOKENS if t])
+            st.caption(f"Streamlit secrets 讀到 {_fm_n} 組 FinMind token（應為 3 組）。")
+            if st.button("🔎 逐組實測是否被 FinMind 接受（每組 1 次請求）", key="fm_tok_check_btn"):
+                import finmind_quota as _fq
 
-            def _fq_get(_u, _h):
-                _r = requests.get(_u, headers=_h, timeout=10)
+                def _fq_get(_u, _h):
+                    _r = requests.get(_u, headers=_h, timeout=10)
+                    try:
+                        return _r.status_code, _r.json()
+                    except Exception:
+                        return _r.status_code, None
                 try:
-                    return _r.status_code, _r.json()
-                except Exception:
-                    return _r.status_code, None
+                    for _row in _fq.probe([t for t in FINMIND_TOKENS if t], _fq_get):
+                        if _row["ok"]:
+                            st.write(f"第{_row['idx']}組：✅ 有效，本小時已用 {_row['used']}／{_row['limit']}")
+                        else:
+                            st.write(f"第{_row['idx']}組：❌ {_row['err']}")
+                except Exception as _e:
+                    st.write(f"實測失敗：{type(_e).__name__}")
+                st.caption("若這裡全部失敗但 GitHub 排程的探測正常，代表 FinMind 的額度端點擋了 Streamlit 雲端 IP（舊紀錄有此現象），不是 token 錯。")
+
+    if is_admin():   # 【R65】內部運維只給管理者
+        with st.expander("🔍 診斷：GITHUB_TOKEN/GITHUB_REPO 是否已正確設定", expanded=False):
+            # 【R84修復】改用_find_secret_anywhere——原本只查最外層+radar_
+            # secrets，實際案例是值被歸類進[supabase]區塊，這個函式掃過所有
+            # 區塊都找得到。
+            _diag_token = _find_secret_anywhere("GITHUB_TOKEN")
+            _diag_repo = _find_secret_anywhere("GITHUB_REPO")
+            st.caption("✅ GITHUB_TOKEN 讀到了" if _diag_token else "❌ GITHUB_TOKEN 完全沒讀到（空字串或不存在）")
+            st.caption("✅ GITHUB_REPO 讀到了" if _diag_repo else "❌ GITHUB_REPO 完全沒讀到（空字串或不存在）")
+
+            # 【R83新增，R96資安修正】兩輪重打都讀不到，可能是被放進某個分類
+            # 底下或存檔沒生效。原本會列出st.secrets完整鍵值結構(欄位名稱)，
+            # 這裡同樣收斂：只回報「有沒有找到目標欄位」，不列出完整的欄位
+            # 清單結構——欄位名稱本身雖然不是密鑰內容，但完整結構清單一樣
+            # 透露了這個系統設定了哪些第三方服務(NVIDIA/FinMind/Supabase等)，
+            # 對第三方使用者來說是不必要的資訊揭露。
+            st.markdown("**st.secrets 掃描結果**")
             try:
-                for _row in _fq.probe([t for t in FINMIND_TOKENS if t], _fq_get):
-                    if _row["ok"]:
-                        st.write(f"第{_row['idx']}組：✅ 有效，本小時已用 {_row['used']}／{_row['limit']}")
-                    else:
-                        st.write(f"第{_row['idx']}組：❌ {_row['err']}")
-            except Exception as _e:
-                st.write(f"實測失敗：{type(_e).__name__}")
-            st.caption("若這裡全部失敗但 GitHub 排程的探測正常，代表 FinMind 的額度端點擋了 Streamlit 雲端 IP（舊紀錄有此現象），不是 token 錯。")
+                _top_keys = list(st.secrets.keys())
+                _found_at = []
+                for _k in _top_keys:
+                    _v = st.secrets[_k]
+                    if hasattr(_v, 'keys') and ('GITHUB_TOKEN' in _v.keys() or 'GITHUB_REPO' in _v.keys()):
+                        _found_at.append(_k)
+                if 'GITHUB_TOKEN' in _top_keys or 'GITHUB_REPO' in _top_keys:
+                    st.caption("✅ 兩個欄位都在最外層（標準位置）")
+                elif _found_at:
+                    # 【R98續82修正，總指揮官反映這段文字誤導成「讀不到」】
+                    # 上面已經明確顯示「✅讀到了」(_find_secret_anywhere能
+                    # 找到任何位置的值)，這段原本寫「需要移到最外層才讀得到」
+                    # 措辭矛盾——功能本身完全正常，只是擺放位置不是標準TOML
+                    # 最外層，不是「讀不到」。改成準確反映實際狀況，不誤導。
+                    st.caption(f"ℹ️ 欄位放在「{'/'.join(_found_at)}」這個分類底下，不是最外層——"
+                              f"但系統用更聰明的方式找到了(見上面兩個✅)，**功能完全正常，不用搬動**。"
+                              f"純粹想整理成標準TOML格式的話可以移到最外層，但不是必要。")
+                else:
+                    st.caption("❌ 完全找不到這兩個欄位，代表存檔沒有真的生效")
+            except Exception as _list_e:
+                # 【R96資安修正】統一標準，完整例外內容改印到伺服器log。
+                print(f"[secrets掃描-診斷] 發生例外：{type(_list_e).__name__}: {_list_e}")
+                st.error("掃描st.secrets時發生例外（詳細原因已寫入伺服器log）。")
 
-    with st.expander("🔍 診斷：GITHUB_TOKEN/GITHUB_REPO 是否已正確設定", expanded=False):
-        # 【R84修復】改用_find_secret_anywhere——原本只查最外層+radar_
-        # secrets，實際案例是值被歸類進[supabase]區塊，這個函式掃過所有
-        # 區塊都找得到。
-        _diag_token = _find_secret_anywhere("GITHUB_TOKEN")
-        _diag_repo = _find_secret_anywhere("GITHUB_REPO")
-        st.caption("✅ GITHUB_TOKEN 讀到了" if _diag_token else "❌ GITHUB_TOKEN 完全沒讀到（空字串或不存在）")
-        st.caption("✅ GITHUB_REPO 讀到了" if _diag_repo else "❌ GITHUB_REPO 完全沒讀到（空字串或不存在）")
-
-        # 【R83新增，R96資安修正】兩輪重打都讀不到，可能是被放進某個分類
-        # 底下或存檔沒生效。原本會列出st.secrets完整鍵值結構(欄位名稱)，
-        # 這裡同樣收斂：只回報「有沒有找到目標欄位」，不列出完整的欄位
-        # 清單結構——欄位名稱本身雖然不是密鑰內容，但完整結構清單一樣
-        # 透露了這個系統設定了哪些第三方服務(NVIDIA/FinMind/Supabase等)，
-        # 對第三方使用者來說是不必要的資訊揭露。
-        st.markdown("**st.secrets 掃描結果**")
-        try:
-            _top_keys = list(st.secrets.keys())
-            _found_at = []
-            for _k in _top_keys:
-                _v = st.secrets[_k]
-                if hasattr(_v, 'keys') and ('GITHUB_TOKEN' in _v.keys() or 'GITHUB_REPO' in _v.keys()):
-                    _found_at.append(_k)
-            if 'GITHUB_TOKEN' in _top_keys or 'GITHUB_REPO' in _top_keys:
-                st.caption("✅ 兩個欄位都在最外層（標準位置）")
-            elif _found_at:
-                # 【R98續82修正，總指揮官反映這段文字誤導成「讀不到」】
-                # 上面已經明確顯示「✅讀到了」(_find_secret_anywhere能
-                # 找到任何位置的值)，這段原本寫「需要移到最外層才讀得到」
-                # 措辭矛盾——功能本身完全正常，只是擺放位置不是標準TOML
-                # 最外層，不是「讀不到」。改成準確反映實際狀況，不誤導。
-                st.caption(f"ℹ️ 欄位放在「{'/'.join(_found_at)}」這個分類底下，不是最外層——"
-                          f"但系統用更聰明的方式找到了(見上面兩個✅)，**功能完全正常，不用搬動**。"
-                          f"純粹想整理成標準TOML格式的話可以移到最外層，但不是必要。")
-            else:
-                st.caption("❌ 完全找不到這兩個欄位，代表存檔沒有真的生效")
-        except Exception as _list_e:
-            # 【R96資安修正】統一標準，完整例外內容改印到伺服器log。
-            print(f"[secrets掃描-診斷] 發生例外：{type(_list_e).__name__}: {_list_e}")
-            st.error("掃描st.secrets時發生例外（詳細原因已寫入伺服器log）。")
-
-        st.caption("如果這裡兩個都顯示❌，代表secrets真的沒被讀進來（格式問題或"
-                  "還沒重啟生效）；如果這裡都顯示✅但按鈕還是失敗，代表token本身"
-                  "權限不足或repo名稱不對，是不同的問題，需要進一步排查時再麻煩"
-                  "告訴我，不需要把這個診斷區塊的截圖直接貼出來（避免意外外流）。")
+            st.caption("如果這裡兩個都顯示❌，代表secrets真的沒被讀進來（格式問題或"
+                      "還沒重啟生效）；如果這裡都顯示✅但按鈕還是失敗，代表token本身"
+                      "權限不足或repo名稱不對，是不同的問題，需要進一步排查時再麻煩"
+                      "告訴我，不需要把這個診斷區塊的截圖直接貼出來（避免意外外流）。")
 
     # 【R64新增，R96改成永遠開啟，R96再調整】定時喚醒——Streamlit Cloud容器
     # 閒置會被回收，背景ping減少被判定閒置的機會。純HEAD請求，不夾帶或恢復
@@ -4267,67 +4278,68 @@ with st.sidebar:
     # 價值有限，總指揮官確認可以直接拿掉，不用留著一個注定顯示失敗訊息
     # 的面板。
 
-    with st.expander("📥 [主攻] 官方 CSV 籌碼強填中樞", expanded=False):
-        uploaded_csvs = st.file_uploader("拖曳證交所三大法人 CSV (T86)", type=['csv'],
-                                         accept_multiple_files=True, key="csv_up_v3")
-        if uploaded_csvs and st.button("🚀 批次強制解析回填至 SQLite", width="stretch"):
-            process_twse_csv(uploaded_csvs)
+    if is_admin():   # 【R65】內部運維只給管理者
+        with st.expander("📥 [主攻] 官方 CSV 籌碼強填中樞", expanded=False):
+            uploaded_csvs = st.file_uploader("拖曳證交所三大法人 CSV (T86)", type=['csv'],
+                                             accept_multiple_files=True, key="csv_up_v3")
+            if uploaded_csvs and st.button("🚀 批次強制解析回填至 SQLite", width="stretch"):
+                process_twse_csv(uploaded_csvs)
 
-        # 【V160改版】FinMind「不帶data_id的全市場模式」是付費方案專屬，
-        # 改成只同步「你實際在看的股票」(持倉+雷達+觀察，通常30-100檔)，
-        # 逐檔同步在免費額度600次/小時內。
-        st.divider()
-        st.markdown("**🔄 批次同步我關注的股票籌碼（含上櫃）**")
-        st.caption("證交所 T86 CSV 只涵蓋上市，上櫃股（6xxx等）沒有批次來源。"
-                   "這顆按鈕會把你的**持倉＋雷達＋觀察清單**裡的股票逐檔同步籌碼"
-                   "（每檔含近40天歷史，5日/10日才算得出來）。"
-                   "⚠️ FinMind 的「一次抓全市場」模式需要付費方案，免費帳號無法使用，"
-                   "所以這裡改成只同步你實際關注的標的——通常30-100檔，額度綽綽有餘。")
+            # 【V160改版】FinMind「不帶data_id的全市場模式」是付費方案專屬，
+            # 改成只同步「你實際在看的股票」(持倉+雷達+觀察，通常30-100檔)，
+            # 逐檔同步在免費額度600次/小時內。
+            st.divider()
+            st.markdown("**🔄 批次同步我關注的股票籌碼（含上櫃）**")
+            st.caption("證交所 T86 CSV 只涵蓋上市，上櫃股（6xxx等）沒有批次來源。"
+                       "這顆按鈕會把你的**持倉＋雷達＋觀察清單**裡的股票逐檔同步籌碼"
+                       "（每檔含近40天歷史，5日/10日才算得出來）。"
+                       "⚠️ FinMind 的「一次抓全市場」模式需要付費方案，免費帳號無法使用，"
+                       "所以這裡改成只同步你實際關注的標的——通常30-100檔，額度綽綽有餘。")
 
-        _watch_codes = []
-        for _sec in ('portfolio', 'pinned_stocks', 'observe_stocks'):
-            _watch_codes.extend(list(st.session_state.get(_sec, {}).keys()))
-        _watch_codes = sorted(set(_watch_codes))
-        _otc_in_list = [c for c in _watch_codes if c.startswith(('4', '5', '6', '8'))]
-        st.caption(f"目前清單共 **{len(_watch_codes)}** 檔"
-                   f"（其中 {len(_otc_in_list)} 檔可能是上櫃/中小型股，最需要這個同步）")
+            _watch_codes = []
+            for _sec in ('portfolio', 'pinned_stocks', 'observe_stocks'):
+                _watch_codes.extend(list(st.session_state.get(_sec, {}).keys()))
+            _watch_codes = sorted(set(_watch_codes))
+            _otc_in_list = [c for c in _watch_codes if c.startswith(('4', '5', '6', '8'))]
+            st.caption(f"目前清單共 **{len(_watch_codes)}** 檔"
+                       f"（其中 {len(_otc_in_list)} 檔可能是上櫃/中小型股，最需要這個同步）")
 
-        if st.button("🔄 開始批次同步", key="batch_sync_btn", width="stretch",
-                     disabled=not _watch_codes):
-            # 【V160修復】按鈕被踢回登入畫面——原本序列迴圈逐一呼叫
-            # FinMind，全部跑完要好幾分鐘不中斷，容易讓Streamlit Cloud判定
-            # 逾時。改成跟持倉/雷達同一套ThreadPoolExecutor，8檔同時處理。
-            _prog = st.progress(0.0, text=f"⚙️ 同步中 0/{len(_watch_codes)}")
-            _ok_n, _fail = 0, []
-            _bs_ctx = get_script_run_ctx()
-            _bs_done = 0
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-                def _sync_with_ctx(code):
-                    if _bs_ctx:
-                        add_script_run_ctx(threading.current_thread(), _bs_ctx)
-                    return sync_single_stock_finmind(code)
-                _bs_futures = {executor.submit(_sync_with_ctx, c): c for c in _watch_codes}
-                for future in concurrent.futures.as_completed(_bs_futures):
-                    _c = _bs_futures[future]
-                    _bs_done += 1
-                    _prog.progress(_bs_done / len(_watch_codes),
-                                  text=f"⚙️ 同步中 {_bs_done}/{len(_watch_codes)}"
-                                       f"（{_bs_done/len(_watch_codes)*100:.0f}%）")
-                    try:
-                        _ok, _msg = future.result()
-                        if _ok:
-                            _ok_n += 1
-                        else:
-                            _fail.append(f"{_c}({_msg})")
-                    except Exception as e:
-                        _fail.append(f"{_c}({type(e).__name__})")
-            _prog.progress(1.0, text="完成")
-            if _ok_n:
-                st.toast(f"✅ 成功同步 {_ok_n}/{len(_watch_codes)} 檔", icon="✅")
-            if _fail:
-                st.toast(f"⚠️ {len(_fail)} 檔失敗：" + "、".join(_fail[:8])
-                           + ("..." if len(_fail) > 8 else ""), icon="⚠️")
-            st.rerun()
+            if st.button("🔄 開始批次同步", key="batch_sync_btn", width="stretch",
+                         disabled=not _watch_codes):
+                # 【V160修復】按鈕被踢回登入畫面——原本序列迴圈逐一呼叫
+                # FinMind，全部跑完要好幾分鐘不中斷，容易讓Streamlit Cloud判定
+                # 逾時。改成跟持倉/雷達同一套ThreadPoolExecutor，8檔同時處理。
+                _prog = st.progress(0.0, text=f"⚙️ 同步中 0/{len(_watch_codes)}")
+                _ok_n, _fail = 0, []
+                _bs_ctx = get_script_run_ctx()
+                _bs_done = 0
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+                    def _sync_with_ctx(code):
+                        if _bs_ctx:
+                            add_script_run_ctx(threading.current_thread(), _bs_ctx)
+                        return sync_single_stock_finmind(code)
+                    _bs_futures = {executor.submit(_sync_with_ctx, c): c for c in _watch_codes}
+                    for future in concurrent.futures.as_completed(_bs_futures):
+                        _c = _bs_futures[future]
+                        _bs_done += 1
+                        _prog.progress(_bs_done / len(_watch_codes),
+                                      text=f"⚙️ 同步中 {_bs_done}/{len(_watch_codes)}"
+                                           f"（{_bs_done/len(_watch_codes)*100:.0f}%）")
+                        try:
+                            _ok, _msg = future.result()
+                            if _ok:
+                                _ok_n += 1
+                            else:
+                                _fail.append(f"{_c}({_msg})")
+                        except Exception as e:
+                            _fail.append(f"{_c}({type(e).__name__})")
+                _prog.progress(1.0, text="完成")
+                if _ok_n:
+                    st.toast(f"✅ 成功同步 {_ok_n}/{len(_watch_codes)} 檔", icon="✅")
+                if _fail:
+                    st.toast(f"⚠️ {len(_fail)} 檔失敗：" + "、".join(_fail[:8])
+                               + ("..." if len(_fail) > 8 else ""), icon="⚠️")
+                st.rerun()
 
     # 【R88新增】門檻參數調整面板——透過get_threshold()統一讀取函式，
     # 直接影響calc_disposal_risk_proxy/is_volume_dump/查1/9/10濾網比對，
@@ -4377,43 +4389,44 @@ with st.sidebar:
                   "由我把數字改進程式碼裡的DEFAULT_THRESHOLDS常數，這樣才會變成"
                   "永久生效、對所有人都適用的新預設值。")
 
-    with st.expander("🩺 資料源健康度檢查", expanded=False):
-        st.caption("**這個功能是為了解決「靜默失敗」**：先前除權息欄位改名、營收參數矛盾這類問題，"
-                   "畫面上都只顯示「查無資料」，看不出是資料源壞了還是本來就沒資料，"
-                   "每次都拖很久才發現。這裡逐一實測每個資料源，直接告訴你誰活著、誰壞了。")
-        if st.button("🩺 立即檢查所有資料源", key="health_check_btn", width="stretch"):
-            _hc_t0 = time.time()
-            _hc_prog = st.progress(0.0, text="逐一測試各資料源中 0/6")
+    if is_admin():   # 【R65】內部運維只給管理者
+        with st.expander("🩺 資料源健康度檢查", expanded=False):
+            st.caption("**這個功能是為了解決「靜默失敗」**：先前除權息欄位改名、營收參數矛盾這類問題，"
+                       "畫面上都只顯示「查無資料」，看不出是資料源壞了還是本來就沒資料，"
+                       "每次都拖很久才發現。這裡逐一實測每個資料源，直接告訴你誰活著、誰壞了。")
+            if st.button("🩺 立即檢查所有資料源", key="health_check_btn", width="stretch"):
+                _hc_t0 = time.time()
+                _hc_prog = st.progress(0.0, text="逐一測試各資料源中 0/6")
 
-            def _hc_cb(done, total):
-                _hc_prog.progress(done / total, text=f"逐一測試各資料源中 {done}/{total}（{done/total*100:.0f}%）")
+                def _hc_cb(done, total):
+                    _hc_prog.progress(done / total, text=f"逐一測試各資料源中 {done}/{total}（{done/total*100:.0f}%）")
 
-            _health = check_data_source_health(get_active_fm_token(), progress_callback=_hc_cb)
-            _hc_prog.empty()
-            st.session_state['health_check_meta'] = {
-                'count': len(_health), 'elapsed': time.time() - _hc_t0,
-                'ts': datetime.now(TAIPEI_TZ).strftime('%H:%M:%S'),
-            }
-            _bad = [h for h in _health if not h['ok']]
-            if not _bad:
-                st.success(f"✅ 全部 {len(_health)} 個資料源正常")
-            else:
-                st.error(f"❌ {len(_bad)} 個資料源異常，需要處理")
-            st.dataframe(pd.DataFrame([{
-                '資料源': h['name'],
-                '狀態': '✅ 正常' if h['ok'] else '❌ 異常',
-                '詳情': h['detail'],
-            } for h in _health]), width="stretch", hide_index=True)
-            # 【R77新增】手機窄螢幕上，這張表的「詳情」欄常常被切掉、要橫向
-            # 捲動才看得到——好幾輪的截圖都只看到「狀態」欄，看不到失敗原因。
-            # 失敗的項目額外用純文字條列一次，不用捲動就看得到完整內容。
-            if _bad:
-                st.markdown("**⚠️ 異常項目詳情（手機版表格容易看不到，這裡列一次）**")
-                for h in _bad:
-                    st.caption(f"❌ **{h['name']}**：{h['detail']}")
-        _hc_meta = st.session_state.get('health_check_meta')
-        if _hc_meta:
-            st.caption(f"🕐 上次檢查：{_hc_meta['count']} 項，共花 {_hc_meta['elapsed']:.1f} 秒（{_hc_meta['ts']}）")
+                _health = check_data_source_health(get_active_fm_token(), progress_callback=_hc_cb)
+                _hc_prog.empty()
+                st.session_state['health_check_meta'] = {
+                    'count': len(_health), 'elapsed': time.time() - _hc_t0,
+                    'ts': datetime.now(TAIPEI_TZ).strftime('%H:%M:%S'),
+                }
+                _bad = [h for h in _health if not h['ok']]
+                if not _bad:
+                    st.success(f"✅ 全部 {len(_health)} 個資料源正常")
+                else:
+                    st.error(f"❌ {len(_bad)} 個資料源異常，需要處理")
+                st.dataframe(pd.DataFrame([{
+                    '資料源': h['name'],
+                    '狀態': '✅ 正常' if h['ok'] else '❌ 異常',
+                    '詳情': h['detail'],
+                } for h in _health]), width="stretch", hide_index=True)
+                # 【R77新增】手機窄螢幕上，這張表的「詳情」欄常常被切掉、要橫向
+                # 捲動才看得到——好幾輪的截圖都只看到「狀態」欄，看不到失敗原因。
+                # 失敗的項目額外用純文字條列一次，不用捲動就看得到完整內容。
+                if _bad:
+                    st.markdown("**⚠️ 異常項目詳情（手機版表格容易看不到，這裡列一次）**")
+                    for h in _bad:
+                        st.caption(f"❌ **{h['name']}**：{h['detail']}")
+            _hc_meta = st.session_state.get('health_check_meta')
+            if _hc_meta:
+                st.caption(f"🕐 上次檢查：{_hc_meta['count']} 項，共花 {_hc_meta['elapsed']:.1f} 秒（{_hc_meta['ts']}）")
 
     # 【R98新增，總指揮官要求：不用再翻Streamlit Cloud原始log才能查問題】
     # 上面「立即檢查」是主動探測（點了才測一次），這裡改成讀既有的
@@ -4422,110 +4435,112 @@ with st.sidebar:
     # 不用主動點按鈕，平常運作中發生的問題（尤其是「很多股票即時報價抓
     # 不到」這種要在盤中當下才重現的狀況）本來就會被動記下來，直接來這裡
     # 查即可，不用再另外調Streamlit Cloud/GitHub Actions的原始console log。
-    with st.expander("📋 資料源異常歷史紀錄（不用翻log，直接查這裡）", expanded=False):
-        st.caption("只顯示「異常」的紀錄（例如TWSE即時報價疑似被限流、Finnhub查詢失敗），"
-                   "正常運作不會產生紀錄，所以這裡空白是好事。"
-                   "來源標記：twse_mis_web=網頁端即時報價、finnhub/finnhub_web=排程端/"
-                   "網頁端隔夜總經HUD、finmind_taiex=大盤20MA判斷。")
-        _hlog_days = st.slider("查最近幾天", 1, 14, 3, key="hlog_days_sld")
-        if st.button("🔍 查詢異常歷史", key="hlog_query_btn", width="stretch"):
-            if SUPABASE_CONN is None:
-                st.warning("Supabase未連線，無法查詢。")
-            else:
-                try:
-                    _hlog_from = (datetime.now(TAIPEI_TZ) - timedelta(days=_hlog_days)).strftime('%Y-%m-%d')
-                    _hlog_res = (SUPABASE_CONN.table("data_source_health_log")
-                                .select("*").eq("ok", False)
-                                .gte("log_date", _hlog_from)
-                                .order("id", desc=True).limit(200).execute())
-                    st.session_state['hlog_rows'] = _hlog_res.data or []
-                except Exception as _hlog_e:
-                    st.warning(f"查詢失敗：{_hlog_e}")
-                    st.session_state['hlog_rows'] = []
-        _hlog_rows = st.session_state.get('hlog_rows')
-        if _hlog_rows is not None:
-            if not _hlog_rows:
-                st.success(f"✅ 最近 {_hlog_days} 天沒有任何異常紀錄。")
-            else:
-                st.dataframe(pd.DataFrame([{
-                    '日期': r.get('log_date'), '來源': r.get('source'),
-                    '對象': r.get('symbol'), '說明': r.get('note', ''),
-                } for r in _hlog_rows]), width="stretch", hide_index=True)
-                st.caption(f"共 {len(_hlog_rows)} 筆異常紀錄（最多顯示200筆，依時間新到舊排序）。")
-        else:
-            st.caption("點上面按鈕查詢（避免每次展開都自動打Supabase）。")
-
-    with st.expander("📊 資料庫完整度與備份還原", expanded=False):
-        # 【V160新增】開機回填天數設定——45天回填視窗隨資料累積越撈越多，
-        # 讓你自己權衡登入速度vs本機快取涵蓋範圍，不影響Supabase完整歷史。
-        _cur_refill = int(float(sb_get_config('boot_refill_days', '45')))
-        st.markdown("**⚙️ 開機回填天數設定**")
-        st.caption("每次重新登入（尤其容器休眠後重啟）都會把這個天數內的籌碼資料從雲端"
-                   "回填到本機，資料量越大等越久。縮小天數能加快登入，"
-                   "不影響 Supabase 雲端的完整歷史——只是本機快取涵蓋範圍變小。")
-        _new_refill = st.slider("回填天數", 7, 90, _cur_refill, 7, key="boot_refill_sld")
-        if _new_refill != _cur_refill and st.button("💾 儲存並套用（下次登入生效）",
-                                                     key="save_refill_days"):
-            sb_set_config('boot_refill_days', str(_new_refill), '開機回填天數')
-            st.success(f"✅ 已設定為 {_new_refill} 天，下次登入生效")
-
-        db_days, db_details = get_db_stats()
-        if db_days == 0:
-            st.warning("⚠️ 目前大腦無籌碼資料")
-        else:
-            st.write(f"當前儲存天數共: {db_days} 天")
-            # 【V160】總指揮官回報「前天31天、今天28天，為什麼變少」——這裡講清楚機制：
-            st.caption("ℹ️ 這是**本機**資料庫的天數，不是雲端。Streamlit Cloud 每次重新部署都會"
-                       "清空本機檔案，開機時只從雲端回填「最近45天內」的資料，所以天數會隨"
-                       "部署與時間視窗滑動而變動。要看完整歷史請以 Supabase 雲端為準；"
-                       "若覺得本機缺資料，按上方「🔼一鍵補推」可把本機補回雲端（反向補回會在開機自動做）。")
-            with st.container(height=150):
-                for detail in db_details:
-                    st.caption(f"📅 {detail[0]}: 已存 {detail[1]} 檔籌碼")
-
-        # 【V160】雲端同步狀態 + 手動補推
-        st.divider()
-        st.markdown("### ☁️ 雲端同步 (Supabase)")
-        if not SUPABASE_ENABLED:
-            st.caption(f"目前純本機模式：{_SUPABASE_INIT_MSG}")
-        else:
-            st.caption("本機資料若比雲端新（例如雙寫上線前匯入的舊資料、或Supabase當機期間漏寫），"
-                       "可用下方按鈕把本機全部資料補推到雲端，兩邊同步。重複推不會產生重複列。")
-            if st.button("🔼 一鍵補推本機資料到雲端", width="stretch"):
-                _push_t0 = time.time()
-                _push_prog = st.progress(0)
-                _push_status = st.empty()
-
-                def _push_cb(kind, done, total):
-                    label = "籌碼" if kind == 'inst' else "大戶"
-                    _push_status.caption(f"補推{label}：{done}/{total}")
-                    _push_prog.progress(min(1.0, done / max(1, total)))
-
-                _ip, _bp = push_all_local_to_supabase(progress_cb=_push_cb)
-                _push_prog.empty()
-                _push_status.empty()
-                st.session_state['push_scan_meta'] = {
-                    'count': _ip + _bp, 'elapsed': time.time() - _push_t0,
-                    'ts': datetime.now(TAIPEI_TZ).strftime('%H:%M:%S'),
-                }
-                if _ip or _bp:
-                    st.success(f"✅ 補推完成：籌碼 {_ip:,} 筆、大戶 {_bp:,} 筆已同步到雲端")
+    if is_admin():   # 【R65】內部運維只給管理者
+        with st.expander("📋 資料源異常歷史紀錄（不用翻log，直接查這裡）", expanded=False):
+            st.caption("只顯示「異常」的紀錄（例如TWSE即時報價疑似被限流、Finnhub查詢失敗），"
+                       "正常運作不會產生紀錄，所以這裡空白是好事。"
+                       "來源標記：twse_mis_web=網頁端即時報價、finnhub/finnhub_web=排程端/"
+                       "網頁端隔夜總經HUD、finmind_taiex=大盤20MA判斷。")
+            _hlog_days = st.slider("查最近幾天", 1, 14, 3, key="hlog_days_sld")
+            if st.button("🔍 查詢異常歷史", key="hlog_query_btn", width="stretch"):
+                if SUPABASE_CONN is None:
+                    st.warning("Supabase未連線，無法查詢。")
                 else:
-                    st.warning("沒有補推任何資料（可能本機無資料，或Supabase連線異常）。")
-            _push_meta = st.session_state.get('push_scan_meta')
-            if _push_meta:
-                st.caption(f"🕐 上次補推：共 {_push_meta['count']:,} 筆，花 {_push_meta['elapsed']:.1f} 秒（{_push_meta['ts']}）")
+                    try:
+                        _hlog_from = (datetime.now(TAIPEI_TZ) - timedelta(days=_hlog_days)).strftime('%Y-%m-%d')
+                        _hlog_res = (SUPABASE_CONN.table("data_source_health_log")
+                                    .select("*").eq("ok", False)
+                                    .gte("log_date", _hlog_from)
+                                    .order("id", desc=True).limit(200).execute())
+                        st.session_state['hlog_rows'] = _hlog_res.data or []
+                    except Exception as _hlog_e:
+                        st.warning(f"查詢失敗：{_hlog_e}")
+                        st.session_state['hlog_rows'] = []
+            _hlog_rows = st.session_state.get('hlog_rows')
+            if _hlog_rows is not None:
+                if not _hlog_rows:
+                    st.success(f"✅ 最近 {_hlog_days} 天沒有任何異常紀錄。")
+                else:
+                    st.dataframe(pd.DataFrame([{
+                        '日期': r.get('log_date'), '來源': r.get('source'),
+                        '對象': r.get('symbol'), '說明': r.get('note', ''),
+                    } for r in _hlog_rows]), width="stretch", hide_index=True)
+                    st.caption(f"共 {len(_hlog_rows)} 筆異常紀錄（最多顯示200筆，依時間新到舊排序）。")
+            else:
+                st.caption("點上面按鈕查詢（避免每次展開都自動打Supabase）。")
 
-        st.divider()
-        st.markdown("### 🔄 強制清除快取重新查詢")
-        st.caption("千張大戶／月營收現在的邏輯：一旦抓到成功的數字，會固定保留著，"
-                  "之後每30分鐘才檢查一次有沒有新資料（新的月營收、新一週的大戶數字）；"
-                  "檢查失敗也不會清空舊數字，會繼續顯示上次抓到的，不會忽有忽無。"
-                  "如果你想立即強制重新檢查，按下方按鈕。")
-        if st.button("🔄 清除大戶／營收快取，立即重查", width="stretch"):
-            _get_smart_cache_store().clear()
-            st.toast("✅ 快取已清除，重新整理畫面後會強制重查最新資料", icon="✅")
-            st.rerun()
+    if is_admin():   # 【R65】內部運維／私人內容只給管理者
+        with st.expander("📊 資料庫完整度與備份還原", expanded=False):
+            # 【V160新增】開機回填天數設定——45天回填視窗隨資料累積越撈越多，
+            # 讓你自己權衡登入速度vs本機快取涵蓋範圍，不影響Supabase完整歷史。
+            _cur_refill = int(float(sb_get_config('boot_refill_days', '45')))
+            st.markdown("**⚙️ 開機回填天數設定**")
+            st.caption("每次重新登入（尤其容器休眠後重啟）都會把這個天數內的籌碼資料從雲端"
+                       "回填到本機，資料量越大等越久。縮小天數能加快登入，"
+                       "不影響 Supabase 雲端的完整歷史——只是本機快取涵蓋範圍變小。")
+            _new_refill = st.slider("回填天數", 7, 90, _cur_refill, 7, key="boot_refill_sld")
+            if _new_refill != _cur_refill and st.button("💾 儲存並套用（下次登入生效）",
+                                                         key="save_refill_days"):
+                sb_set_config('boot_refill_days', str(_new_refill), '開機回填天數')
+                st.success(f"✅ 已設定為 {_new_refill} 天，下次登入生效")
+
+            db_days, db_details = get_db_stats()
+            if db_days == 0:
+                st.warning("⚠️ 目前大腦無籌碼資料")
+            else:
+                st.write(f"當前儲存天數共: {db_days} 天")
+                # 【V160】總指揮官回報「前天31天、今天28天，為什麼變少」——這裡講清楚機制：
+                st.caption("ℹ️ 這是**本機**資料庫的天數，不是雲端。Streamlit Cloud 每次重新部署都會"
+                           "清空本機檔案，開機時只從雲端回填「最近45天內」的資料，所以天數會隨"
+                           "部署與時間視窗滑動而變動。要看完整歷史請以 Supabase 雲端為準；"
+                           "若覺得本機缺資料，按上方「🔼一鍵補推」可把本機補回雲端（反向補回會在開機自動做）。")
+                with st.container(height=150):
+                    for detail in db_details:
+                        st.caption(f"📅 {detail[0]}: 已存 {detail[1]} 檔籌碼")
+
+            # 【V160】雲端同步狀態 + 手動補推
+            st.divider()
+            st.markdown("### ☁️ 雲端同步 (Supabase)")
+            if not SUPABASE_ENABLED:
+                st.caption(f"目前純本機模式：{_SUPABASE_INIT_MSG}")
+            else:
+                st.caption("本機資料若比雲端新（例如雙寫上線前匯入的舊資料、或Supabase當機期間漏寫），"
+                           "可用下方按鈕把本機全部資料補推到雲端，兩邊同步。重複推不會產生重複列。")
+                if st.button("🔼 一鍵補推本機資料到雲端", width="stretch"):
+                    _push_t0 = time.time()
+                    _push_prog = st.progress(0)
+                    _push_status = st.empty()
+
+                    def _push_cb(kind, done, total):
+                        label = "籌碼" if kind == 'inst' else "大戶"
+                        _push_status.caption(f"補推{label}：{done}/{total}")
+                        _push_prog.progress(min(1.0, done / max(1, total)))
+
+                    _ip, _bp = push_all_local_to_supabase(progress_cb=_push_cb)
+                    _push_prog.empty()
+                    _push_status.empty()
+                    st.session_state['push_scan_meta'] = {
+                        'count': _ip + _bp, 'elapsed': time.time() - _push_t0,
+                        'ts': datetime.now(TAIPEI_TZ).strftime('%H:%M:%S'),
+                    }
+                    if _ip or _bp:
+                        st.success(f"✅ 補推完成：籌碼 {_ip:,} 筆、大戶 {_bp:,} 筆已同步到雲端")
+                    else:
+                        st.warning("沒有補推任何資料（可能本機無資料，或Supabase連線異常）。")
+                _push_meta = st.session_state.get('push_scan_meta')
+                if _push_meta:
+                    st.caption(f"🕐 上次補推：共 {_push_meta['count']:,} 筆，花 {_push_meta['elapsed']:.1f} 秒（{_push_meta['ts']}）")
+
+            st.divider()
+            st.markdown("### 🔄 強制清除快取重新查詢")
+            st.caption("千張大戶／月營收現在的邏輯：一旦抓到成功的數字，會固定保留著，"
+                      "之後每30分鐘才檢查一次有沒有新資料（新的月營收、新一週的大戶數字）；"
+                      "檢查失敗也不會清空舊數字，會繼續顯示上次抓到的，不會忽有忽無。"
+                      "如果你想立即強制重新檢查，按下方按鈕。")
+            if st.button("🔄 清除大戶／營收快取，立即重查", width="stretch"):
+                _get_smart_cache_store().clear()
+                st.toast("✅ 快取已清除，重新整理畫面後會強制重查最新資料", icon="✅")
+                st.rerun()
 
 
     st.divider()
@@ -4664,164 +4679,168 @@ with st.sidebar:
         建議都用，各司其職，不是互相替代。</div>""", unsafe_allow_html=True)
 
     st.divider()
-    st.markdown("<div style='font-size:12px; font-weight:bold; margin-bottom:5px;'>📡 系統連線狀態</div>",
-                unsafe_allow_html=True)
-    _sb_icon = "🟢" if SUPABASE_ENABLED else "⚪"
-    _sb_sync = (_BOOT_SYNC_STATE["result"] if _BOOT_SYNC_STATE is not None else st.session_state.get('sb_sync_result', (0, 0)))
-    # 【R96調整】自動輪詢的狀態改依_autorefresh_pkg_ok這個旗標動態顯示——
-    # 套件沒裝時誠實顯示🔴，不再另外用獨立的st.caption警語佔版面。
-    _autorefresh_icon = "🟢" if st.session_state.get('_autorefresh_pkg_ok', True) else "🔴"
-    st.markdown(f"<div style='font-size:11px;'>{'🟢' if API_READY else '🔴'} NVIDIA NIM<br>"
-                f"{'🟢' if FINMIND_READY else '🔴'} FinMind 線路<br>"
-                f"{_sb_icon} Supabase 雲端大腦<br>"
-                f"{_autorefresh_icon} 盤中自動輪詢（3分鐘）＋保持喚醒（10分鐘）</div>", unsafe_allow_html=True)
-    if SUPABASE_ENABLED:
-        if _BOOT_SYNC_STATE is not None and not _BOOT_SYNC_STATE["done"]:
-            # 背景回填中：每 3 秒檢查一次，完成時自動整頁重跑一次，讓需要籌碼的畫面立刻拿到完整資料
-            @st.fragment(run_every=3)
-            def _boot_sync_watch():
-                if _BOOT_SYNC_STATE["done"]:
-                    st.rerun()
-                st.caption("雙軌已啟用｜☁️ 雲端籌碼背景回填中（約 10–15 秒，完成後自動更新）")
-            _boot_sync_watch()
+    if is_admin():   # 【R65】連線狀態與模型偵測屬運維資訊
+        st.markdown("<div style='font-size:12px; font-weight:bold; margin-bottom:5px;'>📡 系統連線狀態</div>",
+                    unsafe_allow_html=True)
+        _sb_icon = "🟢" if SUPABASE_ENABLED else "⚪"
+        _sb_sync = (_BOOT_SYNC_STATE["result"] if _BOOT_SYNC_STATE is not None else st.session_state.get('sb_sync_result', (0, 0)))
+        # 【R96調整】自動輪詢的狀態改依_autorefresh_pkg_ok這個旗標動態顯示——
+        # 套件沒裝時誠實顯示🔴，不再另外用獨立的st.caption警語佔版面。
+        _autorefresh_icon = "🟢" if st.session_state.get('_autorefresh_pkg_ok', True) else "🔴"
+        st.markdown(f"<div style='font-size:11px;'>{'🟢' if API_READY else '🔴'} NVIDIA NIM<br>"
+                    f"{'🟢' if FINMIND_READY else '🔴'} FinMind 線路<br>"
+                    f"{_sb_icon} Supabase 雲端大腦<br>"
+                    f"{_autorefresh_icon} 盤中自動輪詢（3分鐘）＋保持喚醒（10分鐘）</div>", unsafe_allow_html=True)
+        if SUPABASE_ENABLED:
+            if _BOOT_SYNC_STATE is not None and not _BOOT_SYNC_STATE["done"]:
+                # 背景回填中：每 3 秒檢查一次，完成時自動整頁重跑一次，讓需要籌碼的畫面立刻拿到完整資料
+                @st.fragment(run_every=3)
+                def _boot_sync_watch():
+                    if _BOOT_SYNC_STATE["done"]:
+                        st.rerun()
+                    st.caption("雙軌已啟用｜☁️ 雲端籌碼背景回填中（約 10–15 秒，完成後自動更新）")
+                _boot_sync_watch()
+            else:
+                st.caption(f"雙軌已啟用｜開機回填 籌碼{_sb_sync[0]}筆／大戶{_sb_sync[1]}筆")
         else:
-            st.caption(f"雙軌已啟用｜開機回填 籌碼{_sb_sync[0]}筆／大戶{_sb_sync[1]}筆")
-    else:
-        st.caption(f"純本機模式：{_SUPABASE_INIT_MSG}")
+            st.caption(f"純本機模式：{_SUPABASE_INIT_MSG}")
 
-    # 【V160 新功能】NVIDIA 模型手動選擇（預設仍是自動偵測優先 DeepSeek，但可手動切換）
-    if API_READY:
-        _discovered = get_nim_models()
-        if _discovered:
-            _model_short_names = [m.split('/')[-1] for m in _discovered]
-            _prev_choice = st.session_state.get('preferred_nim_model', _model_short_names[0])
-            _default_idx = _model_short_names.index(_prev_choice) if _prev_choice in _model_short_names else 0
-            _picked = st.selectbox("🤖 AI推演偏好模型", _model_short_names, index=_default_idx,
-                                   help="預設優先用DeepSeek(邏輯較強)。可手動切換成清單裡其他偵測到的模型。"
-                                        "如果你選的那個剛好失效，系統會自動退回清單裡其他可用模型，不會整個掛掉。")
-            st.session_state['preferred_nim_model'] = _picked
-        # 【R98續76新增，總指揮官指示：解決NVIDIA模型下架問題】discover_
-        # nim_models()本身有1小時快取，NVIDIA那邊如果剛好暫時不穩定
-        # (連線逾時，不是模型真的下架)，快取住失敗結果要等1小時才會
-        # 自動重新查——按這顆按鈕清除快取、強制立刻重新查詢，不用等。
-        if st.button("🔄 立即重新偵測NVIDIA可用模型", key="btn_refresh_nim_models",
-                    help="懷疑AI推演連不上時按這個，會立刻重新查詢NVIDIA目前真正可用的模型"
-                         "清單，不用等1小時快取自動過期。"):
-            discover_nim_models.clear()
-            st.success("已清除快取，下次AI推演會重新偵測目前可用的模型。")
+        # 【V160 新功能】NVIDIA 模型手動選擇（預設仍是自動偵測優先 DeepSeek，但可手動切換）
+        if API_READY:
+            _discovered = get_nim_models()
+            if _discovered:
+                _model_short_names = [m.split('/')[-1] for m in _discovered]
+                _prev_choice = st.session_state.get('preferred_nim_model', _model_short_names[0])
+                _default_idx = _model_short_names.index(_prev_choice) if _prev_choice in _model_short_names else 0
+                _picked = st.selectbox("🤖 AI推演偏好模型", _model_short_names, index=_default_idx,
+                                       help="預設優先用DeepSeek(邏輯較強)。可手動切換成清單裡其他偵測到的模型。"
+                                            "如果你選的那個剛好失效，系統會自動退回清單裡其他可用模型，不會整個掛掉。")
+                st.session_state['preferred_nim_model'] = _picked
+            # 【R98續76新增，總指揮官指示：解決NVIDIA模型下架問題】discover_
+            # nim_models()本身有1小時快取，NVIDIA那邊如果剛好暫時不穩定
+            # (連線逾時，不是模型真的下架)，快取住失敗結果要等1小時才會
+            # 自動重新查——按這顆按鈕清除快取、強制立刻重新查詢，不用等。
+            if st.button("🔄 立即重新偵測NVIDIA可用模型", key="btn_refresh_nim_models",
+                        help="懷疑AI推演連不上時按這個，會立刻重新查詢NVIDIA目前真正可用的模型"
+                             "清單，不用等1小時快取自動過期。"):
+                discover_nim_models.clear()
+                st.success("已清除快取，下次AI推演會重新偵測目前可用的模型。")
 
 
     # 【R95續13】按鈕移到側邊欄最底部收合展開區，不常用不佔常用功能空間。
     # 【R78/R81】排程補救按鈕——Streamlit Cloud的IP連TDCC會失敗，改成呼叫
     # GitHub API遠端觸發同一個排程，用不會被擋的路徑執行。
-    with st.expander("🔧 千張大戶排程補救（不常用，已有週六自動排程）", expanded=False):
-        st.caption("千張大戶本來就有每週六自動排程抓取，這顆只在你不想等到週六時才需要按。")
-        if st.button("🔄 立即補跑千張大戶（觸發GitHub Actions，不等週六排程）",
-                    key="bh_catchup_btn", width="stretch"):
-            with st.spinner("正在觸發GitHub Actions..."):
-                _ok, _msg = trigger_github_workflow("big_holder")
-                if _ok:
-                    st.success(f"✅ {_msg}")
-                else:
-                    st.warning(f"⚠️ {_msg}")
+    if is_admin():   # 【R65】內部運維只給管理者
+        with st.expander("🔧 千張大戶排程補救（不常用，已有週六自動排程）", expanded=False):
+            st.caption("千張大戶本來就有每週六自動排程抓取，這顆只在你不想等到週六時才需要按。")
+            if st.button("🔄 立即補跑千張大戶（觸發GitHub Actions，不等週六排程）",
+                        key="bh_catchup_btn", width="stretch"):
+                with st.spinner("正在觸發GitHub Actions..."):
+                    _ok, _msg = trigger_github_workflow("big_holder")
+                    if _ok:
+                        st.success(f"✅ {_msg}")
+                    else:
+                        st.warning(f"⚠️ {_msg}")
 
-    with st.expander("💾 備份還原（雲端已自動同步，這裡僅供緊急還原用）", expanded=False):
-        st.caption("雷達／持倉／情報／人工覆寫都已經自動同步進 Supabase 雲端，"
-                   "平常不需要手動備份。這裡保留給萬一雲端出狀況時的緊急還原用，"
-                   "建議一週手動存一次當保險即可，不用每天做。")
-        col_dl1, col_dl2 = st.columns(2)
-        with col_dl1:
-            if os.path.exists(USER_DB_FILE):
-                with open(USER_DB_FILE, "rb") as f:
-                    st.download_button("📄 下載設定檔", f.read(), "54088_database.json",
-                                       "application/json", width="stretch")
-        with col_dl2:
-            if os.path.exists(SQLITE_DB_FILE):
-                with open(SQLITE_DB_FILE, "rb") as f:
-                    st.download_button("🗄️ 下載籌碼庫", f.read(), "54088_inst_history.db",
-                                       "application/octet-stream", width="stretch")
+    if is_admin():   # 【R65】內部運維／私人內容只給管理者
+        with st.expander("💾 備份還原（雲端已自動同步，這裡僅供緊急還原用）", expanded=False):
+            st.caption("雷達／持倉／情報／人工覆寫都已經自動同步進 Supabase 雲端，"
+                       "平常不需要手動備份。這裡保留給萬一雲端出狀況時的緊急還原用，"
+                       "建議一週手動存一次當保險即可，不用每天做。")
+            col_dl1, col_dl2 = st.columns(2)
+            with col_dl1:
+                if os.path.exists(USER_DB_FILE):
+                    with open(USER_DB_FILE, "rb") as f:
+                        st.download_button("📄 下載設定檔", f.read(), "54088_database.json",
+                                           "application/json", width="stretch")
+            with col_dl2:
+                if os.path.exists(SQLITE_DB_FILE):
+                    with open(SQLITE_DB_FILE, "rb") as f:
+                        st.download_button("🗄️ 下載籌碼庫", f.read(), "54088_inst_history.db",
+                                           "application/octet-stream", width="stretch")
 
-        st.divider()
-        uploaded_json = st.file_uploader("上傳 54088_database.json", type=['json'], key="restore_json_v1")
-        uploaded_db = st.file_uploader("上傳 54088_inst_history.db", type=['db'], key="restore_db_v1")
-        if st.button("🚀 執行實體大腦覆蓋還原", width="stretch"):
-            if uploaded_json:
-                with open(USER_DB_FILE, "wb") as f:
-                    f.write(uploaded_json.getbuffer())
-                st.toast("📄 設定檔覆蓋成功！", icon="✅")
-            if uploaded_db:
-                # 【R96修復】原本SQLITE_CONN=get_db_conn()沒加global宣告，
-                # init_sqlite_db()加@st.cache_resource後掩蓋路徑失效，改成
-                # 呼叫.clear()讓快取失效，下次rerun才會真的開新連線。
-                try:
-                    SQLITE_CONN.close()
-                except Exception:
-                    pass
-                with open(SQLITE_DB_FILE, "wb") as f:
-                    f.write(uploaded_db.getbuffer())
-                init_sqlite_db.clear()
-                st.toast("🗄️ 籌碼庫全面覆蓋還原成功！", icon="✅")
-            st.rerun()
+            st.divider()
+            uploaded_json = st.file_uploader("上傳 54088_database.json", type=['json'], key="restore_json_v1")
+            uploaded_db = st.file_uploader("上傳 54088_inst_history.db", type=['db'], key="restore_db_v1")
+            if st.button("🚀 執行實體大腦覆蓋還原", width="stretch"):
+                if uploaded_json:
+                    with open(USER_DB_FILE, "wb") as f:
+                        f.write(uploaded_json.getbuffer())
+                    st.toast("📄 設定檔覆蓋成功！", icon="✅")
+                if uploaded_db:
+                    # 【R96修復】原本SQLITE_CONN=get_db_conn()沒加global宣告，
+                    # init_sqlite_db()加@st.cache_resource後掩蓋路徑失效，改成
+                    # 呼叫.clear()讓快取失效，下次rerun才會真的開新連線。
+                    try:
+                        SQLITE_CONN.close()
+                    except Exception:
+                        pass
+                    with open(SQLITE_DB_FILE, "wb") as f:
+                        f.write(uploaded_db.getbuffer())
+                    init_sqlite_db.clear()
+                    st.toast("🗄️ 籌碼庫全面覆蓋還原成功！", icon="✅")
+                st.rerun()
 
     # 【R71調整】千張大戶已改由system_scheduler.py每週六自動抓取，手動
     # 上傳降級成備用，移到側欄最底下。保留原因：①排程還沒抓過的當週資料
     # 想先手動補上 ②萬一自動化路徑哪天被擋，還有備援。
-    with st.expander("📊 千張大戶（備用：手動上傳CSV）", expanded=False):
-        st.caption("千張大戶現在預設由排程自動處理——每週六台灣時間10:00，"
-                  "system_scheduler.py 會自動向TDCC官方要當週資料、算比例、"
-                  "存進歷史，不用你手動做這件事。")
-        st.caption("這裡是備用入口，兩種情況才需要用：①想先手動補上「這週排程"
-                  "還沒跑」的最新資料；②排程萬一因為官方網址改版而失效時的備援。")
-        st.markdown("下載處：[opendata.tdcc.com.tw/getOD.ashx?id=1-5]"
-                   "(https://opendata.tdcc.com.tw/getOD.ashx?id=1-5)"
-                   "（瀏覽器打開會直接下載CSV，每週六早上更新，只保留當週最新一份，"
-                   "沒辦法回溯抓取已經過去的週次）")
-        _th_file = st.file_uploader("拖曳集保戶股權分散表CSV", type=['csv'], key="tdcc_holding_csv")
-        _th_week = st.date_input("這份資料是哪一週的？（存進歷史用，預設今天）",
-                                 value=datetime.now(TAIPEI_TZ).date(), key="tdcc_week_date")
-        if _th_file is not None and st.button("💾 解析並存入千張大戶歷史",
-                                              width="stretch", key="tdcc_holding_save"):
-            _th_df = parse_tdcc_holding_csv(_th_file.read())
-            if _th_df is None or _th_df.empty:
-                st.warning("⚠️ 解析失敗——請確認這份CSV是集保結算所股權分散表原始檔案，"
-                          "沒有被Excel等軟體另存新檔改過編碼或欄位。")
-            else:
-                _th_ratios = compute_big_holder_ratios(_th_df)
-                _th_small_ratios = compute_small_holder_ratios(_th_df)  # 【R90新增】
-                _th_saved = sb_log_big_holder_weekly(_th_ratios, _th_week.strftime('%Y-%m-%d'),
-                                                     small_ratios=_th_small_ratios)
-                if _th_saved:
-                    st.success(f"✅ 已存入 {_th_saved} 檔股票的千張大戶＋散戶比例（{_th_week}）。"
-                              f"累積到3週以上，戰卡就會開始顯示趨勢。")
+    if is_admin():   # 【R65】內部運維只給管理者
+        with st.expander("📊 千張大戶（備用：手動上傳CSV）", expanded=False):
+            st.caption("千張大戶現在預設由排程自動處理——每週六台灣時間10:00，"
+                      "system_scheduler.py 會自動向TDCC官方要當週資料、算比例、"
+                      "存進歷史，不用你手動做這件事。")
+            st.caption("這裡是備用入口，兩種情況才需要用：①想先手動補上「這週排程"
+                      "還沒跑」的最新資料；②排程萬一因為官方網址改版而失效時的備援。")
+            st.markdown("下載處：[opendata.tdcc.com.tw/getOD.ashx?id=1-5]"
+                       "(https://opendata.tdcc.com.tw/getOD.ashx?id=1-5)"
+                       "（瀏覽器打開會直接下載CSV，每週六早上更新，只保留當週最新一份，"
+                       "沒辦法回溯抓取已經過去的週次）")
+            _th_file = st.file_uploader("拖曳集保戶股權分散表CSV", type=['csv'], key="tdcc_holding_csv")
+            _th_week = st.date_input("這份資料是哪一週的？（存進歷史用，預設今天）",
+                                     value=datetime.now(TAIPEI_TZ).date(), key="tdcc_week_date")
+            if _th_file is not None and st.button("💾 解析並存入千張大戶歷史",
+                                                  width="stretch", key="tdcc_holding_save"):
+                _th_df = parse_tdcc_holding_csv(_th_file.read())
+                if _th_df is None or _th_df.empty:
+                    st.warning("⚠️ 解析失敗——請確認這份CSV是集保結算所股權分散表原始檔案，"
+                              "沒有被Excel等軟體另存新檔改過編碼或欄位。")
                 else:
-                    st.warning("寫入失敗（Supabase未連線？或尚未執行 "
-                              "supabase_migration_r69_big_holder.sql 建立 big_holder_weekly 表）")
+                    _th_ratios = compute_big_holder_ratios(_th_df)
+                    _th_small_ratios = compute_small_holder_ratios(_th_df)  # 【R90新增】
+                    _th_saved = sb_log_big_holder_weekly(_th_ratios, _th_week.strftime('%Y-%m-%d'),
+                                                         small_ratios=_th_small_ratios)
+                    if _th_saved:
+                        st.success(f"✅ 已存入 {_th_saved} 檔股票的千張大戶＋散戶比例（{_th_week}）。"
+                                  f"累積到3週以上，戰卡就會開始顯示趨勢。")
+                    else:
+                        st.warning("寫入失敗（Supabase未連線？或尚未執行 "
+                                  "supabase_migration_r69_big_holder.sql 建立 big_holder_weekly 表）")
 
-        st.divider()
-        # 【R86新增】手動回補歷史——TDCC官方查詢頁面自動抓取會撞CSRF驗證，
-        # 但真人瀏覽手動查是合法的。給快速輸入介面，一口氣補齊過去幾週歷史。
-        st.markdown("**⚡ 快速手動回補單一股票的歷史比例**")
-        st.caption("去 [tdcc.com.tw官方查詢頁]"
-                  "(https://www.tdcc.com.tw/portal/zh/smWeb/qryStock) 手動查詢過去某一週"
-                  "的股權分散表，把「1000張以上」那個級距的百分比抄過來這裡——"
-                  "這是你自己動手查、自己打字輸入，不是程式自動抓取，不受CSRF限制。"
-                  "想快速補齊過去5-10週歷史的話，重複這個動作幾次即可。")
-        _bf_col1, _bf_col2, _bf_col3 = st.columns(3)
-        _bf_code = _bf_col1.text_input("股票代號", key="bh_manual_code", placeholder="例如 2330")
-        _bf_ratio = _bf_col2.number_input("千張大戶比例(%)", min_value=0.0, max_value=100.0,
-                                          step=0.01, key="bh_manual_ratio")
-        _bf_date = _bf_col3.date_input("這是哪一週的資料", key="bh_manual_date")
-        if st.button("💾 存入這一筆歷史", key="bh_manual_save", width="stretch"):
-            if not _bf_code.strip():
-                st.warning("請輸入股票代號。")
-            else:
-                _bf_saved = sb_log_big_holder_weekly({_bf_code.strip(): _bf_ratio},
-                                                     _bf_date.strftime('%Y-%m-%d'))
-                if _bf_saved:
-                    st.success(f"✅ 已存入 {_bf_code.strip()} 在 {_bf_date} 這週的比例"
-                              f"（{_bf_ratio}%）。")
+            st.divider()
+            # 【R86新增】手動回補歷史——TDCC官方查詢頁面自動抓取會撞CSRF驗證，
+            # 但真人瀏覽手動查是合法的。給快速輸入介面，一口氣補齊過去幾週歷史。
+            st.markdown("**⚡ 快速手動回補單一股票的歷史比例**")
+            st.caption("去 [tdcc.com.tw官方查詢頁]"
+                      "(https://www.tdcc.com.tw/portal/zh/smWeb/qryStock) 手動查詢過去某一週"
+                      "的股權分散表，把「1000張以上」那個級距的百分比抄過來這裡——"
+                      "這是你自己動手查、自己打字輸入，不是程式自動抓取，不受CSRF限制。"
+                      "想快速補齊過去5-10週歷史的話，重複這個動作幾次即可。")
+            _bf_col1, _bf_col2, _bf_col3 = st.columns(3)
+            _bf_code = _bf_col1.text_input("股票代號", key="bh_manual_code", placeholder="例如 2330")
+            _bf_ratio = _bf_col2.number_input("千張大戶比例(%)", min_value=0.0, max_value=100.0,
+                                              step=0.01, key="bh_manual_ratio")
+            _bf_date = _bf_col3.date_input("這是哪一週的資料", key="bh_manual_date")
+            if st.button("💾 存入這一筆歷史", key="bh_manual_save", width="stretch"):
+                if not _bf_code.strip():
+                    st.warning("請輸入股票代號。")
                 else:
-                    st.warning("寫入失敗（Supabase未連線？）")
+                    _bf_saved = sb_log_big_holder_weekly({_bf_code.strip(): _bf_ratio},
+                                                         _bf_date.strftime('%Y-%m-%d'))
+                    if _bf_saved:
+                        st.success(f"✅ 已存入 {_bf_code.strip()} 在 {_bf_date} 這週的比例"
+                                  f"（{_bf_ratio}%）。")
+                    else:
+                        st.warning("寫入失敗（Supabase未連線？）")
 
     # 【R98續34新增，總指揮官指示：①要放在側欄最下面，不要卡在中間
     # ②上傳完要清楚顯示存到哪一季，且要能隨時查、不是只看一閃而過的
@@ -4829,38 +4848,39 @@ with st.sidebar:
     # 季度」持續顯示區塊——不用等剛上傳完那一刻的st.success()訊息，
     # 隨時打開這個面板都查得到目前mops_financial_snapshot裡實際有哪些
     # 季度、各幾檔，徹底解決「忘記存到哪一季」這個問題。
-    with st.expander("📥 MOPS財報批次上傳（自助上傳，避免消耗對話資源）", expanded=False):
-        st.caption("流程：真人瀏覽器打開 https://mops.twse.com.tw/mops/web/t163sb04 ，"
-                  "選好市場別/民國年/季別查詢，把5–6張產業別表格分別存成CSV後，"
-                  "直接拖進來這裡，系統會自動辨識產業別、解析、寫進資料庫——"
-                  "不用再透過對話一批一批貼SQL。")
-        _mops_csvs = st.file_uploader("拖曳MOPS財報CSV（可一次選多個檔案，一次通常是5–6個不同產業別）",
-                                      type=['csv'], accept_multiple_files=True, key="mops_csv_up_v1")
-        if _mops_csvs and is_admin() and st.button("🚀 批次解析並寫入 mops_financial_snapshot", width="stretch",
-                                    key="mops_csv_process_btn"):
-            process_mops_csv(_mops_csvs)
-        elif _mops_csvs and not is_admin():
-            st.caption("⚠️ 上傳寫入功能僅總指揮官權限可用，這裡目前是唯讀訪客身分。")
+    if is_admin():   # 【R65】內部運維只給管理者
+        with st.expander("📥 MOPS財報批次上傳（自助上傳，避免消耗對話資源）", expanded=False):
+            st.caption("流程：真人瀏覽器打開 https://mops.twse.com.tw/mops/web/t163sb04 ，"
+                      "選好市場別/民國年/季別查詢，把5–6張產業別表格分別存成CSV後，"
+                      "直接拖進來這裡，系統會自動辨識產業別、解析、寫進資料庫——"
+                      "不用再透過對話一批一批貼SQL。")
+            _mops_csvs = st.file_uploader("拖曳MOPS財報CSV（可一次選多個檔案，一次通常是5–6個不同產業別）",
+                                          type=['csv'], accept_multiple_files=True, key="mops_csv_up_v1")
+            if _mops_csvs and is_admin() and st.button("🚀 批次解析並寫入 mops_financial_snapshot", width="stretch",
+                                        key="mops_csv_process_btn"):
+                process_mops_csv(_mops_csvs)
+            elif _mops_csvs and not is_admin():
+                st.caption("⚠️ 上傳寫入功能僅總指揮官權限可用，這裡目前是唯讀訪客身分。")
 
-        st.divider()
-        st.markdown("**📊 目前資料庫已有的季度**（隨時可查，不用擔心忘記存到哪一季）")
-        if SUPABASE_CONN is None:
-            st.caption("Supabase未連線，無法查詢。")
-        else:
-            try:
-                _mops_all_rows = _sb_fetch_all("mops_financial_snapshot")
-                if not _mops_all_rows:
-                    st.caption("目前資料庫裡還沒有任何MOPS財報資料。")
-                else:
-                    _season_names2 = {1: '第一季', 2: '第二季', 3: '第三季', 4: '第四季'}
-                    _mops_season_counts = {}
-                    for _r in _mops_all_rows:
-                        _key = (_r.get('year_roc'), _r.get('season'))
-                        _mops_season_counts[_key] = _mops_season_counts.get(_key, 0) + 1
-                    for (_yr, _sn), _cnt in sorted(_mops_season_counts.items(), reverse=True):
-                        st.caption(f"民國{_yr}年{_season_names2.get(_sn, f'第{_sn}季')}：**{_cnt}** 檔")
-            except Exception as _mq_e:
-                st.caption(f"⚠️ 查詢失敗：{_mq_e}")
+            st.divider()
+            st.markdown("**📊 目前資料庫已有的季度**（隨時可查，不用擔心忘記存到哪一季）")
+            if SUPABASE_CONN is None:
+                st.caption("Supabase未連線，無法查詢。")
+            else:
+                try:
+                    _mops_all_rows = _sb_fetch_all("mops_financial_snapshot")
+                    if not _mops_all_rows:
+                        st.caption("目前資料庫裡還沒有任何MOPS財報資料。")
+                    else:
+                        _season_names2 = {1: '第一季', 2: '第二季', 3: '第三季', 4: '第四季'}
+                        _mops_season_counts = {}
+                        for _r in _mops_all_rows:
+                            _key = (_r.get('year_roc'), _r.get('season'))
+                            _mops_season_counts[_key] = _mops_season_counts.get(_key, 0) + 1
+                        for (_yr, _sn), _cnt in sorted(_mops_season_counts.items(), reverse=True):
+                            st.caption(f"民國{_yr}年{_season_names2.get(_sn, f'第{_sn}季')}：**{_cnt}** 檔")
+                except Exception as _mq_e:
+                    st.caption(f"⚠️ 查詢失敗：{_mq_e}")
 
 
 # 【2026-10-05 效能優化(稽核 5.3：按「儲存持倉速覽」整頁重跑要 73 秒)】改成 fragment：
@@ -5327,7 +5347,14 @@ def _twii_history_cached(start, end):
     return _yf_ticker("^TWII").history(start=start, end=end, timeout=8, auto_adjust=True)  # 回測：資金曲線對照用還原價
 
 
+# 【R65】私人持倉／模擬倉績效／情報／內部研究與運維面板：唯讀帳號不顯示
+ADMIN_ONLY_PANELS = frozenset({"lz_d11ee291", "lz_strategy_monitor", "lz_952c4d61", "lz_b5bc8cda", "lz_df155485", "lz_67366c97",
+                               "lz_4f4d7af2", "lz_bcb57346", "lz_78ca56b4", "lz_bt_lab"})
+
+
 def _lazy_panel(title, key, default=False):
+    if key in ADMIN_ONLY_PANELS and not is_admin():
+        return False
     _on = st.toggle(f"▸ {title}", value=default, key=key)
     if _on and not st.session_state.get(f"_lzlog_{key}"):
         # 每個 session 每個面板只記一次「被打開」，累積用量資料，一個月後據此決定哪些面板可以移除（批次寫入，幾乎零成本）
@@ -5514,7 +5541,7 @@ if SUPABASE_CONN is not None:
 # 多方看 focus_list.long_entry_hint（2026-10-21 定版：守住開盤，只當過濾）。邏輯與依據見 focus_list.py。
 # 【2026-10-17 老闆：標註要能滑過去看懂、小型股要有提醒】共用：最新 5 年回測報告（優先隨機母體）＋小型股名單，快取 1 小時。
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_sym_stats():
+def load_sym_stats(role=None):   # role 進快取鍵：內部研究統計不可跨身分共用
     """【2026-10-20】每檔個股各條件 × 5/10/20 日勝率（排程 cmd_deep_backtest 產出，ui_selftest_reports summary=cmd_sym_stats）。
     回傳 (stats dict, meta)；沒有資料回 ({}, {})。"""
     if SUPABASE_CONN is None:
@@ -5542,7 +5569,7 @@ def load_bt_reference():
             _pick = next((x["id"] for x in _ids if str((x.get("meta") or {}).get("pool_mode", "")).startswith("random")),
                          _ids[0]["id"] if _ids else None)
             if _pick:
-                _r = (SUPABASE_CONN.table("ui_selftest_reports").select("report").eq("id", _pick).limit(1).execute().data) or []
+                _r = (SUPABASE_CONN.table("ui_selftest_reports").select("report").eq("summary", "cmd_deep_bt").eq("id", _pick).limit(1).execute().data) or []
                 report = (_r[0].get("report") if _r else None) or None
         except Exception as _e:
             print(f"[回測參考] 讀取失敗：{type(_e).__name__}")
@@ -6056,7 +6083,7 @@ if SUPABASE_CONN is not None:
             # 狀態互不干擾。「➕加入雷達」按鈕維持原本st.rerun()(預設
             # scope="app")，原因跟波段候選那裡完全一樣——這個動作要讓
             # 戰情速覽等其他面板看到新股票，需要全頁重跑。
-            _sym_stats, _sym_meta = load_sym_stats()
+            _sym_stats, _sym_meta = load_sym_stats(is_admin())
             _SYM_MIN_N = 8   # 本股不重疊事件少於 8 次不採用（樣本太少），改顯示全體條件數字並標明
 
             def _best_win(cmds, sym=None):
@@ -6475,7 +6502,7 @@ if nav_section == "盤中作戰":
                 st.caption(f"查詢失敗：{e}（可能是尚未執行supabase_migration_r97_intraday_auto_trading.sql建表）")
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _load_bt_rule_panel_data(_conn):
+def _load_bt_rule_panel_data(_conn, role):
     """回測規則面板需要的資料（快取 5 分鐘，避免每次互動都重查）。"""
     out = {"rows": [], "bt_stats": [], "scan": None, "err": None}
     try:
@@ -6521,7 +6548,7 @@ if nav_section == "策略回測":
         if SUPABASE_CONN is None:
             st.caption("Supabase 未連線，無法查詢。")
         else:
-            _bp = _load_bt_rule_panel_data(SUPABASE_CONN)
+            _bp = _load_bt_rule_panel_data(SUPABASE_CONN, is_admin())
             if _bp.get("err"):
                 st.caption(f"查詢失敗：{_bp['err']}")
             _scan = _bp.get("scan") or {}
@@ -6646,7 +6673,7 @@ if nav_section == "策略回測":
     with st.expander("📊 單檔歷史勝率（回測規則）— 看這檔股票過去用這套規則表現如何", expanded=False):
         if SUPABASE_CONN is None:
             st.caption("Supabase 未連線，無法查詢。")
-        _bp = _load_bt_rule_panel_data(SUPABASE_CONN) if SUPABASE_CONN is not None else {"rows": [], "bt_stats": []}
+        _bp = _load_bt_rule_panel_data(SUPABASE_CONN, is_admin()) if SUPABASE_CONN is not None else {"rows": [], "bt_stats": []}
         _rule_opts = {"穿山惡龍": "chuan_e_ma60_40", "爆量回檔": "pullback_burst"}
         _rule_pick = st.radio("規則", list(_rule_opts), horizontal=True, key="bt_sym_rule")
         _rule_key = _rule_opts[_rule_pick]
@@ -7444,94 +7471,95 @@ if nav_section == "盤中作戰":
                 return [], trade_date
 
         if SUPABASE_CONN is not None:
-            with st.expander("⚖️ 多因子權重可視化（即時調整，全市場零延遲重算）", expanded=False):
-                st.caption("每個因子的判斷規則本身不能調（例如「站穩多頭+2」這個規則邏輯"
-                          "不變），能調的是這個因子命中後「分數打幾折/放大幾倍」。拖滑桿"
-                          "全市場即時重算候選池，資料是半夜排程已經算好的，這裡純數學"
-                          "運算，零網路延遲。")
+            if is_admin():   # 【R65】內部運維／私人內容只給管理者
+                with st.expander("⚖️ 多因子權重可視化（即時調整，全市場零延遲重算）", expanded=False):
+                    st.caption("每個因子的判斷規則本身不能調（例如「站穩多頭+2」這個規則邏輯"
+                              "不變），能調的是這個因子命中後「分數打幾折/放大幾倍」。拖滑桿"
+                              "全市場即時重算候選池，資料是半夜排程已經算好的，這裡純數學"
+                              "運算，零網路延遲。")
 
-                _fw_date = get_current_or_last_trading_date()
-                _fw_rows, _fw_used_date = _load_factor_snapshot(_fw_date)
+                    _fw_date = get_current_or_last_trading_date()
+                    _fw_rows, _fw_used_date = _load_factor_snapshot(_fw_date)
 
-                if not _fw_rows:
-                    st.info(f"目前資料庫裡還沒有任何factor_snapshot資料，可能是這個功能上線後"
-                           f"還沒跑過排程（22:00選股排程執行後會開始累積）。")
-                else:
-                    if _fw_used_date != _fw_date:
-                        st.caption(f"ℹ️ {_fw_date} 的快照還沒產生（排程每天22:00後寫入），"
-                                   f"以下先用最近一次的 {_fw_used_date} 資料。")
-                    # 讀已儲存的權重當滑桿初始值，沒存過就全部預設1.0
-                    _saved_weights_raw = sb_get_config('factor_weights_json', '')
-                    try:
-                        _saved_weights = json.loads(_saved_weights_raw) if _saved_weights_raw else {}
-                    except Exception:
-                        _saved_weights = {}
+                    if not _fw_rows:
+                        st.info(f"目前資料庫裡還沒有任何factor_snapshot資料，可能是這個功能上線後"
+                               f"還沒跑過排程（22:00選股排程執行後會開始累積）。")
+                    else:
+                        if _fw_used_date != _fw_date:
+                            st.caption(f"ℹ️ {_fw_date} 的快照還沒產生（排程每天22:00後寫入），"
+                                       f"以下先用最近一次的 {_fw_used_date} 資料。")
+                        # 讀已儲存的權重當滑桿初始值，沒存過就全部預設1.0
+                        _saved_weights_raw = sb_get_config('factor_weights_json', '')
+                        try:
+                            _saved_weights = json.loads(_saved_weights_raw) if _saved_weights_raw else {}
+                        except Exception:
+                            _saved_weights = {}
 
-                    st.markdown("**因子權重倍率**（0=完全關閉，1=原始權重，2=放大兩倍）：")
-                    _fw_weights = {}
-                    _fw_col1, _fw_col2 = st.columns(2)
-                    _factor_names = list(_FACTOR_LABELS.keys())
-                    for i, fname in enumerate(_factor_names):
-                        _target_col = _fw_col1 if i % 2 == 0 else _fw_col2
-                        with _target_col:
-                            _default_w = float(_saved_weights.get(fname, 1.0))
-                            _fw_weights[fname] = st.slider(
-                                _FACTOR_LABELS[fname], 0.0, 2.0, _default_w, 0.1,
-                                key=f"fw_slider_{fname}")
+                        st.markdown("**因子權重倍率**（0=完全關閉，1=原始權重，2=放大兩倍）：")
+                        _fw_weights = {}
+                        _fw_col1, _fw_col2 = st.columns(2)
+                        _factor_names = list(_FACTOR_LABELS.keys())
+                        for i, fname in enumerate(_factor_names):
+                            _target_col = _fw_col1 if i % 2 == 0 else _fw_col2
+                            with _target_col:
+                                _default_w = float(_saved_weights.get(fname, 1.0))
+                                _fw_weights[fname] = st.slider(
+                                    _FACTOR_LABELS[fname], 0.0, 2.0, _default_w, 0.1,
+                                    key=f"fw_slider_{fname}")
 
-                    # 全市場即時重算——純記憶體運算，不打任何網路請求
-                    _fw_results = []
-                    for row in _fw_rows:
-                        _detail = {fname: (row.get(_FACTOR_COL_MAP[fname]) or 0)
-                                  for fname in _factor_names}
-                        _new_score = apply_custom_factor_weights(_detail, _fw_weights)
-                        _fw_results.append({
-                            "symbol": row["symbol"],
-                            "default_score": row.get("total_score_default_weight") or 0,
-                            "new_score": _new_score,
-                        })
+                        # 全市場即時重算——純記憶體運算，不打任何網路請求
+                        _fw_results = []
+                        for row in _fw_rows:
+                            _detail = {fname: (row.get(_FACTOR_COL_MAP[fname]) or 0)
+                                      for fname in _factor_names}
+                            _new_score = apply_custom_factor_weights(_detail, _fw_weights)
+                            _fw_results.append({
+                                "symbol": row["symbol"],
+                                "default_score": row.get("total_score_default_weight") or 0,
+                                "new_score": _new_score,
+                            })
 
-                    _default_long = sum(1 for r in _fw_results if r["default_score"] >= 6)
-                    _default_short = sum(1 for r in _fw_results if r["default_score"] <= -6)
-                    _new_long = sum(1 for r in _fw_results if r["new_score"] >= 6)
-                    _new_short = sum(1 for r in _fw_results if r["new_score"] <= -6)
+                        _default_long = sum(1 for r in _fw_results if r["default_score"] >= 6)
+                        _default_short = sum(1 for r in _fw_results if r["default_score"] <= -6)
+                        _new_long = sum(1 for r in _fw_results if r["new_score"] >= 6)
+                        _new_short = sum(1 for r in _fw_results if r["new_score"] <= -6)
 
-                    st.divider()
-                    _fw_m1, _fw_m2 = st.columns(2)
-                    _fw_m1.metric("偏多攻擊候選(≥6分)", _new_long, delta=_new_long - _default_long)
-                    _fw_m2.metric("偏空防守候選(≤-6分)", _new_short, delta=_new_short - _default_short)
-                    st.caption(f"共{len(_fw_results)}檔，原始權重(全1.0)下：偏多{_default_long}檔／"
-                              f"偏空{_default_short}檔。")
+                        st.divider()
+                        _fw_m1, _fw_m2 = st.columns(2)
+                        _fw_m1.metric("偏多攻擊候選(≥6分)", _new_long, delta=_new_long - _default_long)
+                        _fw_m2.metric("偏空防守候選(≤-6分)", _new_short, delta=_new_short - _default_short)
+                        st.caption(f"共{len(_fw_results)}檔，原始權重(全1.0)下：偏多{_default_long}檔／"
+                                  f"偏空{_default_short}檔。")
 
-                    # 新增/移除的候選名單，讓總指揮官具體看到「調整這組權重實際影響了誰」
-                    _default_long_syms = {r["symbol"] for r in _fw_results if r["default_score"] >= 6}
-                    _new_long_syms = {r["symbol"] for r in _fw_results if r["new_score"] >= 6}
-                    _added_long = _new_long_syms - _default_long_syms
-                    _removed_long = _default_long_syms - _new_long_syms
-                    if _added_long or _removed_long:
-                        st.markdown("**偏多候選變化：**")
-                        if _added_long:
-                            st.caption(f"➕ 新增：{', '.join(sorted(_added_long)[:20])}"
-                                      + (f"（等{len(_added_long)}檔）" if len(_added_long) > 20 else ""))
-                        if _removed_long:
-                            st.caption(f"➖ 移除：{', '.join(sorted(_removed_long)[:20])}"
-                                      + (f"（等{len(_removed_long)}檔）" if len(_removed_long) > 20 else ""))
+                        # 新增/移除的候選名單，讓總指揮官具體看到「調整這組權重實際影響了誰」
+                        _default_long_syms = {r["symbol"] for r in _fw_results if r["default_score"] >= 6}
+                        _new_long_syms = {r["symbol"] for r in _fw_results if r["new_score"] >= 6}
+                        _added_long = _new_long_syms - _default_long_syms
+                        _removed_long = _default_long_syms - _new_long_syms
+                        if _added_long or _removed_long:
+                            st.markdown("**偏多候選變化：**")
+                            if _added_long:
+                                st.caption(f"➕ 新增：{', '.join(sorted(_added_long)[:20])}"
+                                          + (f"（等{len(_added_long)}檔）" if len(_added_long) > 20 else ""))
+                            if _removed_long:
+                                st.caption(f"➖ 移除：{', '.join(sorted(_removed_long)[:20])}"
+                                          + (f"（等{len(_removed_long)}檔）" if len(_removed_long) > 20 else ""))
 
-                    st.divider()
-                    _fw_save_col, _fw_reset_col = st.columns(2)
-                    with _fw_save_col:
-                        if st.button("💾 儲存這組權重", key="fw_save_btn", width="stretch"):
-                            try:
-                                sb_set_config('factor_weights_json', json.dumps(_fw_weights),
-                                            "多因子權重可視化——各因子的自訂權重倍率")
-                                st.success("已儲存，下次打開這個面板會用這組權重當滑桿初始值。")
-                            except Exception as _fw_save_e:
-                                st.error(f"儲存失敗：{_fw_save_e}")
-                    with _fw_reset_col:
-                        if st.button("↩️ 全部還原成1.0", key="fw_reset_btn", width="stretch"):
-                            for fname in _factor_names:
-                                st.session_state[f"fw_slider_{fname}"] = 1.0
-                            st.rerun()
+                        st.divider()
+                        _fw_save_col, _fw_reset_col = st.columns(2)
+                        with _fw_save_col:
+                            if st.button("💾 儲存這組權重", key="fw_save_btn", width="stretch"):
+                                try:
+                                    sb_set_config('factor_weights_json', json.dumps(_fw_weights),
+                                                "多因子權重可視化——各因子的自訂權重倍率")
+                                    st.success("已儲存，下次打開這個面板會用這組權重當滑桿初始值。")
+                                except Exception as _fw_save_e:
+                                    st.error(f"儲存失敗：{_fw_save_e}")
+                        with _fw_reset_col:
+                            if st.button("↩️ 全部還原成1.0", key="fw_reset_btn", width="stretch"):
+                                for fname in _factor_names:
+                                    st.session_state[f"fw_slider_{fname}"] = 1.0
+                                st.rerun()
 
 if nav_section == "策略回測":
     # 【2026-10-14】面板包成獨立片段：切換開關／面板內操作只重跑這個面板，不再整頁重跑
@@ -8611,7 +8639,8 @@ if nav_section == "策略回測":
 
                             st.dataframe(summary_df, width="stretch", hide_index=True)
                             run_id = save_backtest_run(bt_codes, bt_years, mult, bt_doomsday, bt_market_regime, all_rows)
-                            st.caption(f"已寫入{backtest_storage_label()}（run_id={run_id}），下方「歷史回測紀錄」可隨時回顧。")
+                            st.caption(f"已寫入{backtest_storage_label()}（run_id={run_id}），下方「歷史回測紀錄」可隨時回顧。"
+                                       if run_id is not None else "唯讀帳號：僅試算，結果不儲存。")
 
                         st.markdown("""
     **戰略判讀提示**
@@ -8623,9 +8652,10 @@ if nav_section == "策略回測":
                 st.divider()
                 st.markdown("##### 📜 歷史回測紀錄")
                 bt_runs_df = list_backtest_runs(mode='technical')
-                st.caption(f"紀錄儲存位置：{backtest_storage_label()}")
+                st.caption(f"紀錄儲存位置：{backtest_storage_label()}" if is_admin() else "唯讀帳號可以試算；結果不儲存，也不顯示歷史紀錄。")
                 if bt_runs_df.empty:
-                    st.caption("尚無回測紀錄。")
+                    if is_admin():
+                        st.caption("尚無回測紀錄。")
                 else:
                     st.dataframe(bt_runs_df, width="stretch", hide_index=True)
                     bt_pick_id = st.selectbox("選一筆 run_id 回顧摘要", bt_runs_df['run_id'].tolist(), key="bt_pick_run")
@@ -8727,7 +8757,7 @@ if nav_section == "策略回測":
                             st.caption("⚠️ 紅色淡化字的列代表樣本數<30筆——命中率/最大拉回在這種樣本量下"
                                       "容易被單一極端值主導，統計上還不夠可靠，僅供方向參考。")
                             fb_run_id = save_filter_backtest_run(fb_codes, fb_years, fb_rows)
-                            st.caption(f"已寫入{backtest_storage_label()}（run_id={fb_run_id}）。")
+                            st.caption(f"已寫入{backtest_storage_label()}（run_id={fb_run_id}）。" if fb_run_id is not None else "唯讀帳號：僅試算，結果不儲存。")
                             st.markdown("""
     **戰略判讀提示**
     - 樣本數太少（例如個位數）的濾網，命中率參考價值有限，建議擴大股票池或拉長年數再看一次。
@@ -8757,9 +8787,10 @@ if nav_section == "策略回測":
                 st.divider()
                 st.markdown("##### 📜 歷史回測紀錄")
                 fb_runs_df = list_backtest_runs(mode='filter')
-                st.caption(f"紀錄儲存位置：{backtest_storage_label()}")
+                st.caption(f"紀錄儲存位置：{backtest_storage_label()}" if is_admin() else "唯讀帳號可以試算；結果不儲存，也不顯示歷史紀錄。")
                 if fb_runs_df.empty:
-                    st.caption("尚無回測紀錄。")
+                    if is_admin():
+                        st.caption("尚無回測紀錄。")
                 else:
                     st.dataframe(fb_runs_df, width="stretch", hide_index=True)
                     fb_pick_id = st.selectbox("選一筆 run_id 回顧摘要", fb_runs_df['run_id'].tolist(), key="fb_pick_run")
@@ -9461,242 +9492,243 @@ if nav_section == "盤中作戰":
                             except Exception as _viz_e:
                                 st.caption(f"（長條圖繪製失敗，不影響上面的表格資料：{_viz_e}）")
 
-                with st.expander("📐 主力成本校正（輸入籌碼K線前五大券商買均價）", expanded=False):
-                    # 【V160 延伸2 校正機制】總指揮官提出的構想：把「猜測」變成「有已知誤差範圍的估計」
-                    st.markdown("<div style='font-size:13px; font-weight:bold; color:#f1c40f; margin-top:10px;'>"
-                                "📐 主力成本校正（輸入籌碼K線前五大券商買均價，系統自動取平均並比較誰更準）</div>",
-                                unsafe_allow_html=True)
-                    _mf = card.get('mf_cost') or {}
-                    _our_est = _mf.get('heavy_vwap') or _mf.get('vwap20')
-                    if _our_est:
-                        st.caption(f"我們的估計（爆量均價優先，其次VWAP20）：**{_our_est}** 元。"
-                                   f"到籌碼K線「買方Top15」查前五大券商的買均價，連同券商名稱一起填進來，"
-                                   f"系統會自動算五家均值、記錄每家的誤差，累積後還能比較「哪家券商的數字"
-                                   f"跟我們的估計比較一致」。")
-                        st.caption("⚠️ 誠實說明：這比較的是「哪家券商數字比較貼近我們的估計」，"
-                                  "不是絕對客觀的準確度——我們沒有標準答案可以核對，只能互相參照。")
+                if is_admin():   # 【R65】內部運維／私人內容只給管理者
+                    with st.expander("📐 主力成本校正（輸入籌碼K線前五大券商買均價）", expanded=False):
+                        # 【V160 延伸2 校正機制】總指揮官提出的構想：把「猜測」變成「有已知誤差範圍的估計」
+                        st.markdown("<div style='font-size:13px; font-weight:bold; color:#f1c40f; margin-top:10px;'>"
+                                    "📐 主力成本校正（輸入籌碼K線前五大券商買均價，系統自動取平均並比較誰更準）</div>",
+                                    unsafe_allow_html=True)
+                        _mf = card.get('mf_cost') or {}
+                        _our_est = _mf.get('heavy_vwap') or _mf.get('vwap20')
+                        if _our_est:
+                            st.caption(f"我們的估計（爆量均價優先，其次VWAP20）：**{_our_est}** 元。"
+                                       f"到籌碼K線「買方Top15」查前五大券商的買均價，連同券商名稱一起填進來，"
+                                       f"系統會自動算五家均值、記錄每家的誤差，累積後還能比較「哪家券商的數字"
+                                       f"跟我們的估計比較一致」。")
+                            st.caption("⚠️ 誠實說明：這比較的是「哪家券商數字比較貼近我們的估計」，"
+                                      "不是絕對客觀的準確度——我們沒有標準答案可以核對，只能互相參照。")
 
-                        # 【V160 R41 新增】天期選擇器：讓歷史校正紀錄能區分「這是短線建倉
-                        # 還是波段建倉」的均價，不同天期混在一起統計會互相稀釋，之後覆盤時
-                        # 才能看出「這家券商在20日波段特別準，但5日極短線誤差較大」這種細節。
-                        _hold_period = st.selectbox("這次填的是哪個天期的建倉成本？",
-                                                    ["5日", "10日", "20日", "60日"],
-                                                    key=f"cal_period_{code}{btn_suffix}",
-                                                    help="對應你在籌碼K線查詢時選的統計天數")
+                            # 【V160 R41 新增】天期選擇器：讓歷史校正紀錄能區分「這是短線建倉
+                            # 還是波段建倉」的均價，不同天期混在一起統計會互相稀釋，之後覆盤時
+                            # 才能看出「這家券商在20日波段特別準，但5日極短線誤差較大」這種細節。
+                            _hold_period = st.selectbox("這次填的是哪個天期的建倉成本？",
+                                                        ["5日", "10日", "20日", "60日"],
+                                                        key=f"cal_period_{code}{btn_suffix}",
+                                                        help="對應你在籌碼K線查詢時選的統計天數")
 
-                        # 【V160】3組擴為5組——同一檔股票的前五大買方，不是全台前五大券商
-                        # （後者對特定股票不見得相關，見說明文字）。5家平均能再降低雜訊，
-                        # 邊際效益超過5家後遞減，所以停在5不繼續往上加。
-                        #
-                        # 【R98續102新增，總指揮官指示補上先前列為「之後有空再做」的優化】
-                        # 查HiStock均價當預設值帶入，總指揮官依然可以直接修改/覆蓋，
-                        # 不是強制鎖定，純粹省去「已經有系統知道的資料還要重打一次」
-                        # 這個負擔。用code+btn_suffix當快取key，避免同一次頁面重繪
-                        # 重複查詢。
-                        _top5_cache_key = f"top5_broker_{code}{btn_suffix}"
-                        if _top5_cache_key not in st.session_state:
-                            st.session_state[_top5_cache_key] = fetch_broker_avg_price(code, limit=5)
-                        _top5_prefill = st.session_state[_top5_cache_key]
-                        if _top5_prefill:
-                            st.caption(f"💡 已自動帶入HiStock均價當預設值(共{len(_top5_prefill)}家)，"
-                                      f"可直接修改或覆蓋，不是強制鎖定。")
+                            # 【V160】3組擴為5組——同一檔股票的前五大買方，不是全台前五大券商
+                            # （後者對特定股票不見得相關，見說明文字）。5家平均能再降低雜訊，
+                            # 邊際效益超過5家後遞減，所以停在5不繼續往上加。
+                            #
+                            # 【R98續102新增，總指揮官指示補上先前列為「之後有空再做」的優化】
+                            # 查HiStock均價當預設值帶入，總指揮官依然可以直接修改/覆蓋，
+                            # 不是強制鎖定，純粹省去「已經有系統知道的資料還要重打一次」
+                            # 這個負擔。用code+btn_suffix當快取key，避免同一次頁面重繪
+                            # 重複查詢。
+                            _top5_cache_key = f"top5_broker_{code}{btn_suffix}"
+                            if _top5_cache_key not in st.session_state:
+                                st.session_state[_top5_cache_key] = fetch_broker_avg_price(code, limit=5)
+                            _top5_prefill = st.session_state[_top5_cache_key]
+                            if _top5_prefill:
+                                st.caption(f"💡 已自動帶入HiStock均價當預設值(共{len(_top5_prefill)}家)，"
+                                          f"可直接修改或覆蓋，不是強制鎖定。")
 
-                        # 【R98續103新增，總指揮官指示：實作「額外展開完整清單」】
-                        # 總指揮官問「極致能到多少」，查證發現排程端抓HiStock沒有
-                        # 硬性上限(頁面呈現多少存多少)，實測最多見過28家——5家上限
-                        # 純粹是版面設計選擇(5個並排欄位)，不是資料不夠。這裡額外
-                        # 提供一個展開區塊，用表格呈現資料庫裡實際抓到的完整清單
-                        # (上限30，涵蓋實測過的最大值再留餘裕)，不佔用平常的版面，
-                        # 總指揮官需要看更完整全貌時才展開，平常維持簡潔的5欄快速
-                        # 輸入不受影響。
-                        with st.expander(f"📋 查看完整清單（不限5家，資料庫裡實際抓到的全部）",
-                                         expanded=False):
-                            _full_cache_key = f"full_broker_{code}{btn_suffix}"
-                            if _full_cache_key not in st.session_state:
-                                st.session_state[_full_cache_key] = fetch_broker_avg_price(code, limit=30)
-                            _full_list = st.session_state[_full_cache_key]
-                            if _full_list:
-                                st.caption(f"共{len(_full_list)}家券商有均價資料(依買超張數排序)——"
-                                          f"這裡純顯示參考，如果想把某家納入上面5欄的計算，"
-                                          f"直接在上面的下拉選單裡手動選那家券商即可。")
-                                st.dataframe(
-                                    pd.DataFrame([{
-                                        '券商': r['broker_name'], '買均價': r['avg_price'],
-                                        '買超張數': r['net_shares'],
-                                    } for r in _full_list]),
-                                    width="stretch", hide_index=True)
-                            else:
-                                st.caption("這檔目前查無均價資料(可能還沒有分點歷史、或HiStock均價還沒抓到)。")
-
-                        _b_cols = st.columns(5)
-                        _brokers = []
-                        for _i in range(5):
-                            with _b_cols[_i]:
-                                # 【R98續102】如果這一欄有對應的HiStock預抓資料，用它當
-                                # selectbox的預設選中值+number_input的預設數字；沒有的
-                                # 話維持原本「（未選擇）」+0.0的空白狀態，行為完全不變。
-                                _prefill_name = _top5_prefill[_i]["broker_name"] if _i < len(_top5_prefill) else None
-                                _prefill_price = _top5_prefill[_i]["avg_price"] if _i < len(_top5_prefill) else None
-                                _select_options = ["（未選擇）"] + COMMON_BROKER_BRANCHES + ["✏️ 其他（手動輸入）"]
-                                if _prefill_name and _prefill_name in COMMON_BROKER_BRANCHES:
-                                    _default_idx = _select_options.index(_prefill_name)
-                                elif _prefill_name:
-                                    # 預抓到的券商名稱不在常見清單裡，退回「其他手動輸入」
-                                    # 那個選項，並用text_input的value直接帶入名稱
-                                    _default_idx = len(_select_options) - 1
+                            # 【R98續103新增，總指揮官指示：實作「額外展開完整清單」】
+                            # 總指揮官問「極致能到多少」，查證發現排程端抓HiStock沒有
+                            # 硬性上限(頁面呈現多少存多少)，實測最多見過28家——5家上限
+                            # 純粹是版面設計選擇(5個並排欄位)，不是資料不夠。這裡額外
+                            # 提供一個展開區塊，用表格呈現資料庫裡實際抓到的完整清單
+                            # (上限30，涵蓋實測過的最大值再留餘裕)，不佔用平常的版面，
+                            # 總指揮官需要看更完整全貌時才展開，平常維持簡潔的5欄快速
+                            # 輸入不受影響。
+                            with st.expander(f"📋 查看完整清單（不限5家，資料庫裡實際抓到的全部）",
+                                             expanded=False):
+                                _full_cache_key = f"full_broker_{code}{btn_suffix}"
+                                if _full_cache_key not in st.session_state:
+                                    st.session_state[_full_cache_key] = fetch_broker_avg_price(code, limit=30)
+                                _full_list = st.session_state[_full_cache_key]
+                                if _full_list:
+                                    st.caption(f"共{len(_full_list)}家券商有均價資料(依買超張數排序)——"
+                                              f"這裡純顯示參考，如果想把某家納入上面5欄的計算，"
+                                              f"直接在上面的下拉選單裡手動選那家券商即可。")
+                                    st.dataframe(
+                                        pd.DataFrame([{
+                                            '券商': r['broker_name'], '買均價': r['avg_price'],
+                                            '買超張數': r['net_shares'],
+                                        } for r in _full_list]),
+                                        width="stretch", hide_index=True)
                                 else:
-                                    _default_idx = 0
-                                # 【V160 新增】券商名稱改用下拉選單，避免手打錯字（總指揮官回報的需求）。
-                                # 清單外的分點選「其他（手動輸入）」，下面會多跳出一個輸入框，
-                                # 不會因為不在清單裡就選不了。
-                                _bpick = st.selectbox(f"券商{_i+1}", _select_options,
-                                                      index=_default_idx,
-                                                      key=f"cal_bpick_{_i}_{code}{btn_suffix}")
-                                if _bpick == "✏️ 其他（手動輸入）":
-                                    _bname = st.text_input("輸入券商/分點名稱", key=f"cal_bname_{_i}_{code}{btn_suffix}",
-                                                           value=(_prefill_name or "") if _prefill_name and _prefill_name not in COMMON_BROKER_BRANCHES else "",
-                                                           placeholder="例如 凱基-台中")
-                                elif _bpick == "（未選擇）":
-                                    _bname = ""
+                                    st.caption("這檔目前查無均價資料(可能還沒有分點歷史、或HiStock均價還沒抓到)。")
+
+                            _b_cols = st.columns(5)
+                            _brokers = []
+                            for _i in range(5):
+                                with _b_cols[_i]:
+                                    # 【R98續102】如果這一欄有對應的HiStock預抓資料，用它當
+                                    # selectbox的預設選中值+number_input的預設數字；沒有的
+                                    # 話維持原本「（未選擇）」+0.0的空白狀態，行為完全不變。
+                                    _prefill_name = _top5_prefill[_i]["broker_name"] if _i < len(_top5_prefill) else None
+                                    _prefill_price = _top5_prefill[_i]["avg_price"] if _i < len(_top5_prefill) else None
+                                    _select_options = ["（未選擇）"] + COMMON_BROKER_BRANCHES + ["✏️ 其他（手動輸入）"]
+                                    if _prefill_name and _prefill_name in COMMON_BROKER_BRANCHES:
+                                        _default_idx = _select_options.index(_prefill_name)
+                                    elif _prefill_name:
+                                        # 預抓到的券商名稱不在常見清單裡，退回「其他手動輸入」
+                                        # 那個選項，並用text_input的value直接帶入名稱
+                                        _default_idx = len(_select_options) - 1
+                                    else:
+                                        _default_idx = 0
+                                    # 【V160 新增】券商名稱改用下拉選單，避免手打錯字（總指揮官回報的需求）。
+                                    # 清單外的分點選「其他（手動輸入）」，下面會多跳出一個輸入框，
+                                    # 不會因為不在清單裡就選不了。
+                                    _bpick = st.selectbox(f"券商{_i+1}", _select_options,
+                                                          index=_default_idx,
+                                                          key=f"cal_bpick_{_i}_{code}{btn_suffix}")
+                                    if _bpick == "✏️ 其他（手動輸入）":
+                                        _bname = st.text_input("輸入券商/分點名稱", key=f"cal_bname_{_i}_{code}{btn_suffix}",
+                                                               value=(_prefill_name or "") if _prefill_name and _prefill_name not in COMMON_BROKER_BRANCHES else "",
+                                                               placeholder="例如 凱基-台中")
+                                    elif _bpick == "（未選擇）":
+                                        _bname = ""
+                                    else:
+                                        _bname = _bpick
+                                    _bprice = st.number_input(f"買均價", min_value=0.0, step=0.1, format="%.2f",
+                                                              value=float(_prefill_price) if _prefill_price else 0.0,
+                                                              key=f"cal_bprice_{_i}_{code}{btn_suffix}")
+                                    # 【V160 R41 新增】買超張數——這是算籌碼集中度的分子(前5大買超
+                                    # 張數加總 ÷ 當日總成交量)，也是判斷「買超第一名是不是隔日沖
+                                    # 分點」需要的資料(要知道誰的張數最高才知道誰是第一名)。
+                                    _prefill_shares = _top5_prefill[_i]["net_shares"] if _i < len(_top5_prefill) else None
+                                    _bshares = st.number_input(f"買超張數", min_value=0, step=1,
+                                                               value=int(_prefill_shares) if _prefill_shares else 0,
+                                                               key=f"cal_bshares_{_i}_{code}{btn_suffix}")
+                                    if _bname.strip() and _bprice > 0:
+                                        _brokers.append((_bname.strip(), _bprice, _bshares))
+
+                            # 【V160 R41新增，R66升級】籌碼集中度+隔日沖警示——只在這裡
+                            # 顯示，不進排程自動選股評分。
+                            # 【R66】累積到10筆歷史後改用「這次比過去百分之幾高」取代
+                            # 死板的5%門檻，不足10筆時仍用5%當保底。
+                            _total_shares_input = sum(s for _, _, s in _brokers if s > 0)
+                            _concentration = None
+                            if _total_shares_input > 0:
+                                _vol_today = float(card.get('vol', 0) or 0)
+                                if _vol_today > 0:
+                                    _concentration = _total_shares_input / _vol_today * 100
+                                    _pctl, _hist_n = get_concentration_percentile(code, _concentration)
+                                    if _pctl is not None:
+                                        _conc_color = "#ff4d4d" if _pctl >= 80 else "#888"
+                                        _conc_note = (f" ⚠️ 高於這檔股票過去{_hist_n}筆紀錄的{_pctl:.0f}%"
+                                                     if _pctl >= 80 else f"（這檔股票歷史第{_pctl:.0f}百分位，基於{_hist_n}筆紀錄）")
+                                    else:
+                                        _conc_color = "#ff4d4d" if _concentration > 5.0 else "#888"
+                                        _conc_note = ((' ⚠️ 超過5%起跑門檻（樣本不足10筆前的保底門檻）')
+                                                     if _concentration > 5.0 else '（樣本不足10筆，暫用5%保底門檻，累積夠了會自動改跟自己歷史比）')
+                                    st.markdown(f"<div style='font-size:13px; color:{_conc_color};'>"
+                                               f"📊 籌碼集中度（前5大買超張數/當日成交量）：<b>{_concentration:.2f}%</b>"
+                                               f"{_conc_note}</div>",
+                                               unsafe_allow_html=True)
                                 else:
-                                    _bname = _bpick
-                                _bprice = st.number_input(f"買均價", min_value=0.0, step=0.1, format="%.2f",
-                                                          value=float(_prefill_price) if _prefill_price else 0.0,
-                                                          key=f"cal_bprice_{_i}_{code}{btn_suffix}")
-                                # 【V160 R41 新增】買超張數——這是算籌碼集中度的分子(前5大買超
-                                # 張數加總 ÷ 當日總成交量)，也是判斷「買超第一名是不是隔日沖
-                                # 分點」需要的資料(要知道誰的張數最高才知道誰是第一名)。
-                                _prefill_shares = _top5_prefill[_i]["net_shares"] if _i < len(_top5_prefill) else None
-                                _bshares = st.number_input(f"買超張數", min_value=0, step=1,
-                                                           value=int(_prefill_shares) if _prefill_shares else 0,
-                                                           key=f"cal_bshares_{_i}_{code}{btn_suffix}")
-                                if _bname.strip() and _bprice > 0:
-                                    _brokers.append((_bname.strip(), _bprice, _bshares))
+                                    st.caption("（當日成交量資料不足，無法計算集中度）")
 
-                        # 【V160 R41新增，R66升級】籌碼集中度+隔日沖警示——只在這裡
-                        # 顯示，不進排程自動選股評分。
-                        # 【R66】累積到10筆歷史後改用「這次比過去百分之幾高」取代
-                        # 死板的5%門檻，不足10筆時仍用5%當保底。
-                        _total_shares_input = sum(s for _, _, s in _brokers if s > 0)
-                        _concentration = None
-                        if _total_shares_input > 0:
-                            _vol_today = float(card.get('vol', 0) or 0)
-                            if _vol_today > 0:
-                                _concentration = _total_shares_input / _vol_today * 100
-                                _pctl, _hist_n = get_concentration_percentile(code, _concentration)
-                                if _pctl is not None:
-                                    _conc_color = "#ff4d4d" if _pctl >= 80 else "#888"
-                                    _conc_note = (f" ⚠️ 高於這檔股票過去{_hist_n}筆紀錄的{_pctl:.0f}%"
-                                                 if _pctl >= 80 else f"（這檔股票歷史第{_pctl:.0f}百分位，基於{_hist_n}筆紀錄）")
-                                else:
-                                    _conc_color = "#ff4d4d" if _concentration > 5.0 else "#888"
-                                    _conc_note = ((' ⚠️ 超過5%起跑門檻（樣本不足10筆前的保底門檻）')
-                                                 if _concentration > 5.0 else '（樣本不足10筆，暫用5%保底門檻，累積夠了會自動改跟自己歷史比）')
-                                st.markdown(f"<div style='font-size:13px; color:{_conc_color};'>"
-                                           f"📊 籌碼集中度（前5大買超張數/當日成交量）：<b>{_concentration:.2f}%</b>"
-                                           f"{_conc_note}</div>",
-                                           unsafe_allow_html=True)
-                            else:
-                                st.caption("（當日成交量資料不足，無法計算集中度）")
+                                # 隔日沖警示：找出買超張數最高的那家，比對是否命中已知名單(靜態+動態)
+                                _top_buyer = max(_brokers, key=lambda x: x[2]) if _brokers else None
+                                _dyn_brokers3 = get_dynamic_day_trader_brokers(SUPABASE_CONN) if SUPABASE_CONN else {}
+                                if _top_buyer and _top_buyer[2] > 0 and check_day_trader_alert(_top_buyer[0], _dyn_brokers3):
+                                    _tier_note = _dyn_brokers3.get(_top_buyer[0], "")
+                                    _tier_str = f"（動態統計：{_tier_note}）" if _tier_note else ""
+                                    st.warning(f"⚠️ 買超第一名「{_top_buyer[0]}」疑似隔日沖分點{_tier_str}——"
+                                              f"同一分點底下客戶眾多，這不代表這筆一定是隔日沖操作，"
+                                              f"但今天大買、留意隔天是否開高倒貨。")
 
-                            # 隔日沖警示：找出買超張數最高的那家，比對是否命中已知名單(靜態+動態)
-                            _top_buyer = max(_brokers, key=lambda x: x[2]) if _brokers else None
-                            _dyn_brokers3 = get_dynamic_day_trader_brokers(SUPABASE_CONN) if SUPABASE_CONN else {}
-                            if _top_buyer and _top_buyer[2] > 0 and check_day_trader_alert(_top_buyer[0], _dyn_brokers3):
-                                _tier_note = _dyn_brokers3.get(_top_buyer[0], "")
-                                _tier_str = f"（動態統計：{_tier_note}）" if _tier_note else ""
-                                st.warning(f"⚠️ 買超第一名「{_top_buyer[0]}」疑似隔日沖分點{_tier_str}——"
-                                          f"同一分點底下客戶眾多，這不代表這筆一定是隔日沖操作，"
-                                          f"但今天大買、留意隔天是否開高倒貨。")
+                                # 【R98新增，總指揮官指示：隔日沖佔比欄位自動化】用broker_flows
+                                # 批次資料算隔日沖佔比，不用再手動上傳CSV。這裡跟前面的
+                                # check_day_trader_alert警示是互補：前者只看買超第一名單一
+                                # 分點，這裡算的是「所有命中名單的分點合計」佔前15大買超的
+                                # 比重，資訊更完整。
+                                if SUPABASE_CONN:
+                                    try:
+                                        _latest_date_res = (SUPABASE_CONN.table("broker_flows")
+                                                             .select("log_date").eq("symbol", code)
+                                                             .order("log_date", desc=True).limit(1).execute())
+                                        _latest_bf_date = (_latest_date_res.data[0]["log_date"]
+                                                           if _latest_date_res.data else None)
+                                    except Exception:
+                                        _latest_bf_date = None
+                                    if _latest_bf_date:
+                                        _dt_ratio = compute_day_trader_ratio_from_broker_flows(
+                                            SUPABASE_CONN, code, _latest_bf_date, dynamic_brokers=_dyn_brokers3)
+                                        if _dt_ratio["ratio_pct"] is not None:
+                                            _r = _dt_ratio["ratio_pct"]
+                                            _r_color = "#ff4d4d" if _r > 20.0 else "#888"
+                                            st.markdown(
+                                                f"<div style='color:{_r_color}; font-size:13px;'>"
+                                                f"📐 隔日沖佔比(前15大買超口徑，{esc(_latest_bf_date)})：<b>{_r}%</b>"
+                                                f"{'　⚠️超過20%警戒門檻' if _r > 20.0 else ''}"
+                                                f"　<span style='color:#666; font-size:11px;'>"
+                                                f"(命中分點：{'、'.join(esc(b) for b in _dt_ratio['matched_brokers']) or '無'})"
+                                                f"</span></div>", unsafe_allow_html=True)
+                                            st.caption("⚠️ 此比重基準是broker_flows前15大買超合計，"
+                                                      "不是當日總成交量——與CSV手動分析的「佔當日總成交量」"
+                                                      "定義不同，僅供互相參考，不可直接比較數字。")
 
-                            # 【R98新增，總指揮官指示：隔日沖佔比欄位自動化】用broker_flows
-                            # 批次資料算隔日沖佔比，不用再手動上傳CSV。這裡跟前面的
-                            # check_day_trader_alert警示是互補：前者只看買超第一名單一
-                            # 分點，這裡算的是「所有命中名單的分點合計」佔前15大買超的
-                            # 比重，資訊更完整。
-                            if SUPABASE_CONN:
-                                try:
-                                    _latest_date_res = (SUPABASE_CONN.table("broker_flows")
-                                                         .select("log_date").eq("symbol", code)
-                                                         .order("log_date", desc=True).limit(1).execute())
-                                    _latest_bf_date = (_latest_date_res.data[0]["log_date"]
-                                                       if _latest_date_res.data else None)
-                                except Exception:
-                                    _latest_bf_date = None
-                                if _latest_bf_date:
-                                    _dt_ratio = compute_day_trader_ratio_from_broker_flows(
-                                        SUPABASE_CONN, code, _latest_bf_date, dynamic_brokers=_dyn_brokers3)
-                                    if _dt_ratio["ratio_pct"] is not None:
-                                        _r = _dt_ratio["ratio_pct"]
-                                        _r_color = "#ff4d4d" if _r > 20.0 else "#888"
-                                        st.markdown(
-                                            f"<div style='color:{_r_color}; font-size:13px;'>"
-                                            f"📐 隔日沖佔比(前15大買超口徑，{esc(_latest_bf_date)})：<b>{_r}%</b>"
-                                            f"{'　⚠️超過20%警戒門檻' if _r > 20.0 else ''}"
-                                            f"　<span style='color:#666; font-size:11px;'>"
-                                            f"(命中分點：{'、'.join(esc(b) for b in _dt_ratio['matched_brokers']) or '無'})"
-                                            f"</span></div>", unsafe_allow_html=True)
-                                        st.caption("⚠️ 此比重基準是broker_flows前15大買超合計，"
-                                                  "不是當日總成交量——與CSV手動分析的「佔當日總成交量」"
-                                                  "定義不同，僅供互相參考，不可直接比較數字。")
+                                        # 【R98新增，總指揮官指示：買賣家數差代理指標】
+                                        _bs_diff = compute_buyer_seller_branch_diff_proxy(
+                                            SUPABASE_CONN, code, _latest_bf_date)
+                                        if _bs_diff["diff_proxy"] is not None:
+                                            _bs_color = "#00c853" if _bs_diff["is_concentrated_proxy"] else "#888"
+                                            st.markdown(
+                                                f"<div style='color:{_bs_color}; font-size:13px;'>"
+                                                f"⚖️ 買賣家數差(代理)：買{_bs_diff['buyer_branch_count']}分點 "
+                                                f"− 賣{_bs_diff['seller_branch_count']}分點 = "
+                                                f"<b>{_bs_diff['diff_proxy']:+d}</b>"
+                                                f"{'　🎯籌碼集中(代理判定)' if _bs_diff['is_concentrated_proxy'] else ''}"
+                                                f"</div>", unsafe_allow_html=True)
+                                            st.caption("⚠️ 代理指標——broker_flows只有前15大分點，"
+                                                      "算的是「分點家數」不是CMoney原版定義的「帳戶數」，"
+                                                      "僅供方向性參考，數值不可直接比較CMoney原版報告的數字。")
 
-                                    # 【R98新增，總指揮官指示：買賣家數差代理指標】
-                                    _bs_diff = compute_buyer_seller_branch_diff_proxy(
-                                        SUPABASE_CONN, code, _latest_bf_date)
-                                    if _bs_diff["diff_proxy"] is not None:
-                                        _bs_color = "#00c853" if _bs_diff["is_concentrated_proxy"] else "#888"
-                                        st.markdown(
-                                            f"<div style='color:{_bs_color}; font-size:13px;'>"
-                                            f"⚖️ 買賣家數差(代理)：買{_bs_diff['buyer_branch_count']}分點 "
-                                            f"− 賣{_bs_diff['seller_branch_count']}分點 = "
-                                            f"<b>{_bs_diff['diff_proxy']:+d}</b>"
-                                            f"{'　🎯籌碼集中(代理判定)' if _bs_diff['is_concentrated_proxy'] else ''}"
-                                            f"</div>", unsafe_allow_html=True)
-                                        st.caption("⚠️ 代理指標——broker_flows只有前15大分點，"
-                                                  "算的是「分點家數」不是CMoney原版定義的「帳戶數」，"
-                                                  "僅供方向性參考，數值不可直接比較CMoney原版報告的數字。")
-
-                        if is_admin() and st.button("💾 記錄校正（自動算均值＋逐家分開記錄）",
-                                     key=f"cal_save_{code}{btn_suffix}", width="stretch"):
-                            if len(_brokers) >= 1:
-                                _prices_only = [(n, p) for n, p, _s in _brokers]
-                                _avg = round(sum(p for _, p in _prices_only) / len(_prices_only), 2)
-                                _ok_all = True
-                                for _bname, _bprice, _bshares in _brokers:
+                            if is_admin() and st.button("💾 記錄校正（自動算均值＋逐家分開記錄）",
+                                         key=f"cal_save_{code}{btn_suffix}", width="stretch"):
+                                if len(_brokers) >= 1:
+                                    _prices_only = [(n, p) for n, p, _s in _brokers]
+                                    _avg = round(sum(p for _, p in _prices_only) / len(_prices_only), 2)
+                                    _ok_all = True
+                                    for _bname, _bprice, _bshares in _brokers:
+                                        _ok_all = sb_log_cost_calibration(
+                                            code, _our_est, _bprice, "券商個別", _bname,
+                                            buy_shares=_bshares if _bshares > 0 else None,
+                                            holding_period=_hold_period) and _ok_all
                                     _ok_all = sb_log_cost_calibration(
-                                        code, _our_est, _bprice, "券商個別", _bname,
-                                        buy_shares=_bshares if _bshares > 0 else None,
-                                        holding_period=_hold_period) and _ok_all
-                                _ok_all = sb_log_cost_calibration(
-                                    code, _our_est, _avg, "五家均值", "五家均值",
-                                    holding_period=_hold_period, concentration_pct=_concentration) and _ok_all
-                                if _ok_all:
-                                    _err = (_our_est - _avg) / _avg * 100 if _avg else 0
-                                    st.toast(f"✅ 已記錄 {len(_brokers)} 家券商＋均值（{_hold_period}天期）：我們 {_our_est} "
-                                              f"vs 均值 {_avg}，誤差 {_err:+.1f}%", icon="✅")
-                                    st.rerun()
+                                        code, _our_est, _avg, "五家均值", "五家均值",
+                                        holding_period=_hold_period, concentration_pct=_concentration) and _ok_all
+                                    if _ok_all:
+                                        _err = (_our_est - _avg) / _avg * 100 if _avg else 0
+                                        st.toast(f"✅ 已記錄 {len(_brokers)} 家券商＋均值（{_hold_period}天期）：我們 {_our_est} "
+                                                  f"vs 均值 {_avg}，誤差 {_err:+.1f}%", icon="✅")
+                                        st.rerun()
+                                    else:
+                                        st.warning("部分寫入失敗（Supabase 未連線？或尚未執行 supabase_migration_extensions.sql "
+                                                  "新增 broker_name 欄位）")
                                 else:
-                                    st.warning("部分寫入失敗（Supabase 未連線？或尚未執行 supabase_migration_extensions.sql "
-                                              "新增 broker_name 欄位）")
-                            else:
-                                st.warning("請至少填一組「券商名稱＋買均價」。")
+                                    st.warning("請至少填一組「券商名稱＋買均價」。")
 
-                        _cal_rows = sb_get_cost_calibration(code)
-                        _cal_sum = summarize_calibration(_cal_rows)
-                        if _cal_sum:
-                            st.caption(f"📊 這檔已校正 {_cal_sum['count']} 筆｜平均絕對誤差 "
-                                       f"**{_cal_sum['mean_abs_err']}%**｜誤差≤10%的比例 "
-                                       f"{_cal_sum['within_10pct']}%｜{_cal_sum['bias']}")
-                            _by_broker = summarize_calibration_by_broker(_cal_rows)
-                            if len(_by_broker) > 1:
-                                st.markdown("**券商準確度排行（越前面跟我們的估計越接近）**")
-                                st.dataframe(pd.DataFrame([
-                                    {'券商': b, '筆數': s['count'], '平均絕對誤差%': s['mean_abs_err'],
-                                     '誤差≤10%比例': s['within_10pct'], '偏差方向': s['bias']}
-                                    for b, s in _by_broker.items()
-                                ]), width="stretch", hide_index=True)
-                    else:
-                        st.caption("目前這檔的主力成本估計不可用（股價資料不足），無法校正。")
+                            _cal_rows = sb_get_cost_calibration(code)
+                            _cal_sum = summarize_calibration(_cal_rows)
+                            if _cal_sum:
+                                st.caption(f"📊 這檔已校正 {_cal_sum['count']} 筆｜平均絕對誤差 "
+                                           f"**{_cal_sum['mean_abs_err']}%**｜誤差≤10%的比例 "
+                                           f"{_cal_sum['within_10pct']}%｜{_cal_sum['bias']}")
+                                _by_broker = summarize_calibration_by_broker(_cal_rows)
+                                if len(_by_broker) > 1:
+                                    st.markdown("**券商準確度排行（越前面跟我們的估計越接近）**")
+                                    st.dataframe(pd.DataFrame([
+                                        {'券商': b, '筆數': s['count'], '平均絕對誤差%': s['mean_abs_err'],
+                                         '誤差≤10%比例': s['within_10pct'], '偏差方向': s['bias']}
+                                        for b, s in _by_broker.items()
+                                    ]), width="stretch", hide_index=True)
+                        else:
+                            st.caption("目前這檔的主力成本估計不可用（股價資料不足），無法校正。")
 
                 with st.expander("📊 查詢深度財報（毛利率／ROE／現金流品質）", expanded=False):
                     # 【V160 新增】深度財報分析（毛利率/ROE/現金流品質），按需查詢不進批次掃描

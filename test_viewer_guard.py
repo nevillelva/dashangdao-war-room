@@ -32,7 +32,7 @@ def app():
     c.table("system_config").update({"a": 1}).eq("k", "v").execute()  # 應被擋
     c.table("perf_log").insert({"a": 1}).execute()            # 白名單，應放行
     c.rpc("do_something_write")                                # 應被擋
-    c.rpc("get_stats")                                         # 唯讀 rpc，放行
+    c.rpc("get_stats")                                         # R65：唯讀一律不開放 rpc
     rd = c.table("user_state").select("*").execute().data      # 讀取一律放行
     st.session_state["_wlog"] = list(fc.log)
     st.session_state["_read_ok"] = bool(rd)
@@ -56,10 +56,11 @@ for k, dis in state.items():
         assert not dis, f"唯讀白名單按鈕不該被停用：{k}"
     else:
         assert dis, f"唯讀不該可按：{k}"
+assert len(at.get("download_button")) == 0, "唯讀不可產生下載按鈕（停用的按鈕仍帶下載網址）"
 wlog = at.session_state["_wlog"]
 assert ("insert", "perf_log") in [tuple(x) for x in wlog], "白名單表應放行"
 assert ("upsert", "user_state") not in [tuple(x) for x in wlog] and ("update", "system_config") not in [tuple(x) for x in wlog], "非白名單寫入必須被擋"
-assert ("rpc", "do_something_write") not in [tuple(x) for x in wlog] and ("rpc", "get_stats") in [tuple(x) for x in wlog]
+assert ("rpc", "do_something_write") not in [tuple(x) for x in wlog] and ("rpc", "get_stats") not in [tuple(x) for x in wlog]
 assert at.session_state["_read_ok"], "讀取不該被擋"
 print("OK viewer guard：停用", sum(state[k] for k in state), "個、放行", sum(not v for v in state.values()), "個；寫入白名單/代理正確")
 
@@ -68,6 +69,7 @@ at2 = AppTest.from_function(app, default_timeout=60)
 at2.session_state["role_for_test"] = "admin"
 at2.run()
 assert all(not b.disabled for b in at2.button), "admin 的按鈕不該被停用"
+assert len(at2.get("download_button")) == 1, "admin 要有下載按鈕（偵測有效）"
 w2 = [tuple(x) for x in at2.session_state["_wlog"]]
 assert ("upsert", "user_state") in w2 and ("update", "system_config") in w2, "admin 寫入不該被擋"
 print("OK admin 不受影響")

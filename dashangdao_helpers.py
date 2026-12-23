@@ -2951,6 +2951,9 @@ def save_backtest_run(stock_list, years, atr_multiplier, enable_doomsday, use_ma
     """把這次回測結果存起來，不用每次重開網頁就砍掉重測。
     【2026-10-05】改存雲端 Supabase（backtest_runs / backtest_signals）：Streamlit Cloud 容器重啟會清掉本機 SQLite，
     之前存的回測紀錄會憑空消失。雲端寫入失敗才退回本機 SQLite（並在畫面註明）。"""
+    if not _full_read_access():   # 【R65】唯讀／身分不明只能試算，不儲存；權限拒絕不可退回本機寫入
+        _note_viewer_block("backtest.save", "technical")
+        return None
     meta = {"run_time": datetime.now(TAIPEI_TZ).strftime('%Y-%m-%d %H:%M'), "stock_list": ','.join(stock_list),
             "years": years, "atr_multiplier": atr_multiplier, "enable_doomsday": int(enable_doomsday),
             "use_market_regime": int(use_market_regime), "sample_count": len(all_rows), "mode": "technical"}
@@ -2987,6 +2990,8 @@ _BT_RUN_COLS = ['run_id', 'run_time', 'stock_list', 'years', 'atr_multiplier', '
 
 def list_backtest_runs(limit=20, mode=None):
     """歷史回測紀錄清單。雲端 Supabase 優先；雲端讀取失敗/不可用才讀本機 SQLite。"""
+    if not _full_read_access():
+        return pd.DataFrame()
     if _bt_cloud_ok():
         try:
             q = SUPABASE_CONN.table("backtest_runs").select(",".join(_BT_RUN_COLS))
@@ -3015,6 +3020,8 @@ def list_backtest_runs(limit=20, mode=None):
 
 def _bt_load_signals(run_id):
     """讀某次 run 的 signals：目前清單來自哪（雲端/本機）就從哪讀，避免兩邊 run_id 撞號。"""
+    if not _full_read_access():
+        return pd.DataFrame()
     if _BT_LAST_STORE.get("where") == "cloud" and _bt_cloud_ok():
         try:
             return _bt_cloud_load_signals(run_id, "stock,date,signal,future_3d_ret,future_10d_ret,is_breached,filter_name")
@@ -3052,6 +3059,9 @@ def save_filter_backtest_run(stock_list, years, all_rows):
     # 【R98續124修復，總指揮官指示3日改5日】run_filter_backtest()回傳的all_rows現在用future_5d_ret這個key；
     # 資料表裡的欄位名稱 future_3d_ret 保留不變(改欄位名要改 schema)，只是寫進去的值現在是5日報酬。
     # 【2026-10-05】與 save_backtest_run 同：雲端 Supabase 優先、失敗才退本機 SQLite。
+    if not _full_read_access():   # 【R65】唯讀／身分不明只能試算，不儲存；權限拒絕不可退回本機寫入
+        _note_viewer_block("backtest.save", "filter")
+        return None
     meta = {"run_time": datetime.now(TAIPEI_TZ).strftime('%Y-%m-%d %H:%M'), "stock_list": ','.join(stock_list),
             "years": years, "sample_count": len(all_rows), "mode": "filter"}
     if _bt_cloud_ok():
@@ -3181,7 +3191,15 @@ def _sb_safe(fn, *args, _timeout=15, **kwargs):
         return False, None
     _executor = _get_sb_call_executor()
     try:
-        future = _executor.submit(fn, *args, **kwargs)
+        role = _current_role()
+
+        def _run():
+            _TL.role = role
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _TL.role = None
+        future = _executor.submit(_run)
         return True, future.result(timeout=_timeout)
     except concurrent.futures.TimeoutError:
         print(f"[Supabase 警告] {getattr(fn, '__name__', 'call')} 逾時（{_timeout}秒），已放棄本次呼叫")
@@ -4379,6 +4397,9 @@ def get_symbol_performance(symbol):
 
 
 def safe_upsert_big_holder(code, date_str, percent_value):
+    if not _full_read_access():
+        _note_viewer_block("local_sqlite", "safe_upsert_big_holder")
+        return False
     is_valid = (percent_value is not None and percent_value != ''
                 and isinstance(percent_value, (int, float)) and percent_value > 0.0)
     if not is_valid:
@@ -6058,6 +6079,8 @@ def init_session_state():
 
 
 def load_and_isolate_db():
+    if not _full_read_access():   # 【R65】本機存檔只給管理者；登入前與唯讀一律不讀進 session
+        return
     if not st.session_state.get('db_loaded', False):
         if os.path.exists(USER_DB_FILE):
             try:
@@ -6188,15 +6211,244 @@ VIEWER_BUTTON_ALLOW = (
 VIEWER_BLOCKED_LOG = []   # 最近被擋下的動作（診斷用，最多保留200筆）
 
 
-def is_readonly_session():
-    """目前這個 Streamlit session 是不是 viewer（唯讀）。沒有 session 脈絡(背景執行緒)回傳 False。"""
+# 【2026-12-23 資料隔離 R65】唯讀帳號會給外部人員。原則：預設拒絕——只有管理者（或明示宣告的可信排程）全權；
+# 唯讀與身分不明一律只能讀「列明的公開行情／公開市場分析欄位」，只能新增/覆蓋公開快取與日誌。
+# 沒列在下面的表、欄位、快取鍵、設定鍵、RPC，一律只給管理者。
+_c = lambda s_: frozenset(s_.split())
+VIEWER_PUBLIC_COLUMNS = {
+    # 交易所／集保／公開資訊觀測站／投信公告等公開資料
+    "inst_holding": _c("date symbol foreign_buy trust_buy dealer_buy margin big_holder big_holder_date"),
+    "twse_market_snapshot": _c("trade_date symbol f_buy t_buy d_buy margin_diff pe dividend_yield pb_ratio source created_at rev_yoy rev_mom "
+                               "revenue_ym close_price trading_value trading_volume margin_balance margin_limit short_balance short_diff"),
+    "official_open_data": _c("id dataset data_date symbol payload source_url created_at"),
+    "big_holder_history": _c("code date percent"),
+    "big_holder_weekly": _c("id symbol week_date ratio_pct created_at small_holder_pct"),
+    "broker_flows": _c("id symbol log_date broker_name buy_shares sell_shares net_shares created_at avg_price broker_code pct_of_volume"),
+    "tpex_broker_top": _c("log_date symbol stock_name stock_rank firm firm_rank buy_shares sell_shares updated_at"),
+    "mops_events": _c("id ev_key ev_date ev_time market symbol name subject clause category direction importance event_date body_excerpt fetched_at"),
+    "mops_financial_snapshot": _c("id symbol year_roc season quarter_end_date disclosure_date_est revenue gross_profit operating_income net_income "
+                                  "eps market scraped_at total_assets total_liabilities current_assets current_liabilities equity_total debt_ratio"),
+    "news_items": _c("id url_hash source title url published_at symbols ai_ok fetched_at summary"),
+    "etf_dividend_events": _c("symbol ex_date cash_per_unit pay_date pay_date_estimated source updated_at"),
+    "etf_dividend_result": _c("symbol ex_date cash before_price after_price kind source updated_at"),
+    "etf_holdings": _c("symbol as_of stock_name stock_code weight shares source created_at"),
+    "etf_master": _c("symbol name market last_price price_date freq updated_at first_seen listed_date active div_income_ratio price_1y "
+                     "price_1y_date vol_1y mdd_1y sharpe_1y beta_1y aum_twd units_out aum_date holdings_date holdings_source"),
+    "etf_price_daily": _c("symbol trade_date close source updated_at"),
+    "stock_shares_outstanding": _c("symbol shares updated_at last_attempt_at"),
+    "intraday_5min_bars": _c("id symbol trade_date bar_time open high low close volume sample_count created_at outer_volume inner_volume"),
+    "live_quote_cache": _c("symbol price quote_time quote_date change_pct open high low prev_close updated_at"),
+    # 由公開資料算出的市場面分析（不含持倉、成本、損益）
+    "broker_style_daily": _c("symbol log_date verdict top15_buy flip_buy build_buy foreign_buy other_buy flip_pct build_pct foreign_pct flip_sell "
+                             "build_sell build_net_win hist_days detail updated_at"),
+    "factor_snapshot": _c("id trade_date symbol f_ma_position f_foreign_buy f_volume_ratio f_open_high_close_low f_buffer_pct f_landmine "
+                          "f_ma_compression_breakout f_institutional_resonance f_institutional_persistence f_revenue_momentum "
+                          "total_score_default_weight created_at"),
+    "market_signal_snapshot": _c("trade_date symbol score reasons created_at"),
+    "smart_money_candidates": _c("id trade_date symbol patterns turnover_pct vol_ratio_5d created_at trading_value inst_net_5d foreign_streak "
+                                 "trust_streak shares above_ma20 above_ma60 broke_20d_high rev_yoy"),
+    "overnight_scan_results": _c("symbol scan_date matched_commands score name price card_snapshot sig"),
+    "premarket_outcome": _c("brief_date symbol category direction score close_prev ret_1d ret_5d updated_at"),
+    "financial_health_snapshot": _c("id symbol scan_quarter scan_date quarter_date gross_margin roe cash_quality cash_quality_note created_at "
+                                    "updated_at debt_ratio interest_coverage free_cash_flow risk_score risk_level current_ratio"),
+    "industry_pe_stats": _c("industry median_pe sample_count updated_date created_at"),
+    "industry_revenue_stats": _c("industry yoy_mean yoy_median sample_count updated_date created_at"),
+    # 戰卡快取：計算函式只用公開行情與觀察清單，不讀持倉或內部研究表（見 test_viewer_isolation_r65）
+    "warcard_cache": _c("symbol trade_date is_full payload computed_at"),
+}
+# 內容混合的表：欄位清單之外，另外限制可讀的鍵值或逐列遮蔽
+VIEWER_PUBLIC_COLUMNS.update({
+    "app_data_cache": _c("cache_key value updated_at"),
+    "system_config": _c("config_key config_value updated_at"),
+    "user_state": _c("state_key state_value updated_at"),
+    "premarket_brief": _c("brief_date generated_at sent_at status brief supplement supplement_sent_at"),
+})
+VIEWER_READABLE_TABLES = frozenset(VIEWER_PUBLIC_COLUMNS)
+VIEWER_CACHE_PREFIXES = ("revenue:", "dividend_fallback:", "pe_hist:", "overnight_macro_last_good")
+VIEWER_CONFIG_KEYS = frozenset({
+    "div_yield_min", "boot_refill_days", "warcard_cache_enabled", "trail_stop_enabled", "trail_stop_mult",
+    "trail_stop_activate_mult", "factor_weights_json", "rotation_scan_cache", "taiex_last",
+    "industry_map_backup_cache", "industry_leader_map", "mis_circuit_breaker_enabled", "etf_corp_actions_v1",
+    "etf_no_trade_v1", "sector_map_v1",
+})
+# 依查詢條件放行：(欄位, 允許判斷)。沒帶這個條件的查詢一律回空。
+VIEWER_KEYED_TABLES = {
+    "system_config": ("config_key", lambda k: k in VIEWER_CONFIG_KEYS),
+    "app_data_cache": ("cache_key", lambda k: str(k or "").startswith(VIEWER_CACHE_PREFIXES)),
+}
+# 唯讀／身分不明可寫的只有這些（只准 insert／upsert，不准 update／delete）
+VIEWER_WRITE_METHODS = ("insert", "upsert")
+_TL = threading.local()   # 把呼叫端身分帶進 _sb_safe 的工作執行緒
+_TRUSTED_PROCESS = False
+
+
+def declare_trusted_process():
+    """排程／維護腳本明示自己是可信程序。只在沒有網頁伺服器的程序內有效。"""
+    global _TRUSTED_PROCESS
+    _TRUSTED_PROCESS = True
+
+
+def _runtime_exists():
+    try:
+        from streamlit import runtime
+        return runtime.exists()
+    except Exception:
+        return True   # 判斷不出來就當作網頁程序（fail closed）
+
+
+def _current_role():
+    """'admin'／'viewer'／None（判斷不出來）。"""
+    role = getattr(_TL, "role", None)
+    if role is not None:
+        return role
     try:
         from streamlit.runtime.scriptrunner import get_script_run_ctx
         if get_script_run_ctx() is None:
-            return False
-        return st.session_state.get("user_role", "") == "viewer"
+            return None
+        return st.session_state.get("user_role") or None
     except Exception:
-        return False
+        return None
+
+
+def _full_read_access():
+    """管理者，或明示宣告的可信排程。身分不明一律不是。"""
+    role = _current_role()
+    return role == "admin" or (role is None and _TRUSTED_PROCESS and not _runtime_exists())
+
+
+def is_readonly_session():
+    """目前這個呼叫是不是 viewer（唯讀）。"""
+    return _current_role() == "viewer"
+
+
+_SYMBOL_RE = re.compile(r"^[0-9]{4,6}[A-Z]?$")
+_PLAIN_RE = re.compile(r"^[0-9月年/\-: T.%+]{0,32}$")
+_OVERRIDE_FIELDS = ("ts", "date", "ratio", "mom", "yoy", "month")
+
+
+def _public_watchlist(v):
+    """觀察／釘選清單：只留股票代號，自由文字標籤一律換掉。"""
+    if not isinstance(v, dict):
+        return {}
+    return {k: "觀察清單" for k in v if isinstance(k, str) and _SYMBOL_RE.match(k)}
+
+
+def _public_override(v):
+    """人工覆寫值：只留股票代號與數值／日期欄位。"""
+    if not isinstance(v, dict):
+        return {}
+    out = {}
+    for k, d in v.items():
+        if isinstance(k, str) and _SYMBOL_RE.match(k) and isinstance(d, dict):
+            out[k] = {f: x for f, x in d.items() if f in _OVERRIDE_FIELDS
+                      and (isinstance(x, (int, float)) or (isinstance(x, str) and _PLAIN_RE.match(x)))}
+    return out
+
+
+_USER_STATE_PUBLIC = {"pinned_stocks": _public_watchlist, "observe_stocks": _public_watchlist, "revenue_override": _public_override,
+                      "dividend_override": _public_override, "bigholder_override": _public_override}
+
+
+def _redact_user_state(row):
+    v = row.get("state_value")
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except Exception:
+            v = None
+    clean = {k: f(v[k]) for k, f in _USER_STATE_PUBLIC.items() if k in v} if isinstance(v, dict) else {}
+    return dict(row, state_value=clean)
+
+
+_BRIEF_KEYS = ("date", "generated_hm", "ai_status", "regime_line", "us_line", "attribution", "podcast", "n_new_events")
+_PICK_KEYS = ("symbol", "name", "bias", "own", "rank_score", "sector", "why", "risk", "tech", "ai_direction",
+              "card_signal", "card_score", "card_align", "events")
+
+
+def _redact_brief_part(part):
+    """早盤簡報：只保留列明的公開欄位；持倉個股、持倉提醒、AI 總評與新聞挑選都不給。"""
+    if not isinstance(part, dict):
+        return {}
+    out = {k: part[k] for k in _BRIEF_KEYS if k in part}
+    if "picks" in part:
+        out["picks"] = [{k: p[k] for k in _PICK_KEYS if k in p} for p in (part["picks"] or []) if not p.get("own")]
+    if isinstance(part.get("calendar"), dict):
+        out["calendar"] = {k: part["calendar"][k] for k in ("exdiv", "disposal", "notice", "meetings") if k in part["calendar"]}
+    return out
+
+
+def _redact_brief(row):
+    out = dict(row)
+    for k in ("brief", "supplement"):
+        if k in out:
+            out[k] = _redact_brief_part(out[k])
+    return out
+
+
+_VIEWER_ROW_FILTERS = {"user_state": _redact_user_state, "premarket_brief": _redact_brief}
+
+
+def _public_row(name, row):
+    allowed = VIEWER_PUBLIC_COLUMNS[name]
+    row = {k: v for k, v in row.items() if k in allowed}
+    flt = _VIEWER_ROW_FILTERS.get(name)
+    return flt(row) if flt else row
+
+
+class _Rows:
+    def __init__(self, data, count=None):
+        self.data = data
+        self.count = count if count is not None else (len(data) if isinstance(data, list) else None)
+
+
+class _ReadQuery:
+    """包住 select 查詢鏈，執行當下依身分決定給全部、公開欄位、或空結果。"""
+
+    def __init__(self, builder, name, key=None):
+        self._b, self._name, self._key = builder, name, key
+
+    def __getattr__(self, n):
+        attr = getattr(self._b, n)
+        if not callable(attr):
+            return _ReadQuery(attr, self._name, self._key) if hasattr(attr, "execute") else attr
+
+        def f(*a, **k):
+            column = VIEWER_KEYED_TABLES.get(self._name, (None,))[0]
+            key = a[1] if (n == "eq" and len(a) > 1 and a[0] == column) else self._key
+            res = attr(*a, **k)
+            return _ReadQuery(res, self._name, key) if hasattr(res, "execute") or res is self._b else res
+        return f
+
+    def execute(self, *a, **k):
+        if _full_read_access():
+            return self._b.execute(*a, **k)
+        name = self._name
+        allowed = name in VIEWER_PUBLIC_COLUMNS
+        if name in VIEWER_KEYED_TABLES:
+            allowed = self._key is not None and (VIEWER_KEYED_TABLES[name][1](self._key) or (
+                # preheat_token 只在登入前（身分未定）比對用
+                name == "system_config" and self._key == "preheat_token" and _current_role() is None))
+        if not allowed:
+            return _Rows([])
+        res = self._b.execute(*a, **k)
+        data = res.data
+        if isinstance(data, dict):
+            return _Rows(_public_row(name, data))
+        return _Rows([_public_row(name, r) for r in (data or [])], getattr(res, "count", None))
+
+
+def scrub_private_session():
+    """唯讀 session 不得留有持倉等私人資料（容器上的本機存檔、前一位登入者殘留）。"""
+    if st.session_state.get("user_role", "") == "admin":
+        return
+    for k in ("portfolio", "intelligence_pool", "analysis_history"):
+        st.session_state[k] = {}
+    # 本機存檔可能帶著管理者的自由文字標籤，一併清成公開版本
+    for k, f in _USER_STATE_PUBLIC.items():
+        if k in st.session_state:
+            st.session_state[k] = f(st.session_state[k])
+    for k in ("pf_full_compute_cache", "nightly_report_cache", "single_ai_report"):
+        st.session_state.pop(k, None)
 
 
 def _note_viewer_block(kind, what):
@@ -6220,16 +6472,30 @@ class _BlockedQuery:
         return self
 
 
+def _public_write_allowed(name, method, payload):
+    """唯讀／身分不明的寫入：只准公開快取與日誌的新增/覆蓋。"""
+    if method not in VIEWER_WRITE_METHODS or name not in VIEWER_WRITABLE_TABLES:
+        return False
+    if name == "app_data_cache":
+        rows = payload if isinstance(payload, list) else [payload]
+        ok = VIEWER_KEYED_TABLES["app_data_cache"][1]
+        return all(isinstance(r, dict) and ok(r.get("cache_key")) for r in rows)
+    return True
+
+
 class _ViewerGuardedTable:
     def __init__(self, builder, name):
         self._b = builder
         self._name = name
 
     def _guard(self, method, *a, **k):
-        if is_readonly_session() and self._name not in VIEWER_WRITABLE_TABLES:
+        if not _full_read_access() and not _public_write_allowed(self._name, method, a[0] if a else k.get("json")):
             _note_viewer_block(f"supabase.{method}", self._name)
             return _BlockedQuery()
         return getattr(self._b, method)(*a, **k)
+
+    def select(self, *a, **k):
+        return _ReadQuery(self._b.select(*a, **k), self._name)
 
     def insert(self, *a, **k):
         return self._guard("insert", *a, **k)
@@ -6244,11 +6510,13 @@ class _ViewerGuardedTable:
         return self._guard("delete", *a, **k)
 
     def __getattr__(self, n):
+        if not _full_read_access():
+            raise AttributeError(n)
         return getattr(self._b, n)
 
 
 class ViewerGuardedClient:
-    """包住 supabase client：viewer 只能寫白名單內的快取/日誌表，其餘寫入與 rpc 一律不送出。"""
+    """包住 supabase client：非管理者只能讀公開欄位、寫公開快取/日誌；RPC 與其他介面一律不開放。"""
 
     def __init__(self, client):
         self._c = client
@@ -6260,12 +6528,14 @@ class ViewerGuardedClient:
         return self.table(name)
 
     def rpc(self, fn, *a, **k):
-        if is_readonly_session() and not str(fn).lower().startswith(("get_", "list_", "select_", "read_", "v_")):
+        if not _full_read_access():
             _note_viewer_block("supabase.rpc", fn)
             return _BlockedQuery()
         return self._c.rpc(fn, *a, **k)
 
     def __getattr__(self, n):
+        if not _full_read_access():
+            raise AttributeError(n)
         return getattr(self._c, n)
 
 
@@ -6287,6 +6557,9 @@ def install_viewer_guards():
             else:
                 self_, rest = None, args
             label = rest[0] if rest else kwargs.get("label", "")
+            if kind == "download_button" and not _full_read_access():
+                _note_viewer_block("ui.download_button", label)
+                return False
             if is_readonly_session() and (kind in ("file_uploader", "download_button") or not _viewer_label_allowed(label)):
                 _note_viewer_block(f"ui.{kind}", label)
                 kwargs["disabled"] = True
