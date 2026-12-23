@@ -1,0 +1,3 @@
+# 匯入頁獨立啟動需要的套件（版本同 requirements.txt）
+streamlit~=1.52.2
+pandas~=2.3.3

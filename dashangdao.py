@@ -8828,6 +8828,18 @@ if nav_section == "策略回測":
                                   "再決定，系統不會自動修改任何判斷邏輯。")
     _lzf_lz_3a0fff09()
 
+if nav_section == "策略回測":
+    # 【R55】研究資料匯入：只寫本機研究匯入庫，不碰 Supabase、正式策略與回測輸入；唯讀帳號不能匯入
+    @st.fragment
+    def _lzf_lz_r55import():
+        if _lazy_panel('📥 研究資料匯入（官方檔／封存回應，先預覽再匯入）', 'lz_r55import'):
+            try:
+                import research_import_ui_r55 as _ri55
+                _ri55.render(st, can_write=is_admin(), scope="fragment")
+            except Exception as _ri55_e:
+                st.error(f"研究資料匯入頁載入失敗：{type(_ri55_e).__name__}")
+    _lzf_lz_r55import()
+
 if nav_section == "情報覆盤":
     # 【2026-10-14】面板包成獨立片段：切換開關／面板內操作只重跑這個面板，不再整頁重跑
     @st.fragment

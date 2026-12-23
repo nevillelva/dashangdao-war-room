@@ -11,3 +11,7 @@ tuning_out/
 .streamlit/secrets.toml
 ui_selftest_out/
 *.log
+
+# 【R55】研究匯入庫（本機資料，不進版控）
+research_import_store/
+.venv/
