@@ -94,6 +94,22 @@ def test_us_market_latest_before_decision():
     assert item(P.review(D3, [bt()], **ctx(us=old)))["美股"]["決策前"] is None                                # 太舊不冒充最近
 
 
+def test_market_closure_rows_do_not_break_averages():
+    """休市日誤建的空列不算交易日；整天沒有列的交易日要列為缺漏（R71 整合時補）。"""
+    c = ctx()
+    ds = sorted({r["trade_date"] for r in c["prices"]})
+    weekdays = [d for d in ds if d < D0 and P.date.fromisoformat(d).weekday() < 5]
+    shut, gap = weekdays[-6], weekdays[-3]
+    for r in c["prices"]:
+        if r["trade_date"] == shut:
+            r["close_price"] = r["trading_volume"] = None
+    assert item(P.review(D3, [bt()], **c))["個股技術"]["均線"]["MA20"] is None
+    ok = P.review(D3, [bt()], **c, closed={shut})
+    assert item(ok)["個股技術"]["均線"]["MA20"] is not None
+    c["prices"] = [r for r in c["prices"] if r["trade_date"] != gap]
+    assert any("整天" in w and gap in w for w in P.review(D3, [bt()], **c, closed={shut})["缺漏"])
+
+
 def test_technical_and_industry_asof_signal():
     c = ctx()
     full = item(P.review(D3, [bt()], **c))

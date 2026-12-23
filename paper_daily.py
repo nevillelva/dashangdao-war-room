@@ -351,13 +351,20 @@ def concentration(trades, day):
 
 
 # ---------------------------------------------------------------- 組報告
-def review(day, trades, index=(), news=(), prices=(), factors=(), sectors=None, us=(), runs=()):
+def review(day, trades, index=(), news=(), prices=(), factors=(), sectors=None, us=(), runs=(), closed=()):
+    """closed：已知休市日（含颱風假）。快照在休市日可能誤建沒有價格的列，不算交易日。"""
     date.fromisoformat(day)
+    prices = [r for r in prices if d10(r["trade_date"]) not in closed]
     cut, px, flags = at(day, CUTOFF), Prices(prices), []
     tx = next((x for x in index if isinstance(x, dict) and d10(x.get("date")) == day and x.get("final") is True and num(x.get("change_pct")) is not None
                and (not x.get("saved_at") or (stamp(x["saved_at"]) and stamp(x["saved_at"]) <= cut))), {})
     if not tx:
         flags.append("當日大盤收盤未確認或未保存")
+    if closed and px.days:   # 整天沒有快照列的平日：均線與漲跌會跨過它，必須說明
+        d0, d1 = max(date.fromisoformat(px.days[0]), date.fromisoformat(day) - timedelta(days=90)), date.fromisoformat(day)
+        gone = [x for x in ((d0 + timedelta(days=i)).isoformat() for i in range((d1 - d0).days)) if date.fromisoformat(x).weekday() < 5 and x not in closed and x not in px.days]
+        if gone:
+            flags.append("行情快照整天沒有資料：" + "、".join(gone) + "（均線與漲跌以其餘交易日計算）")
     c = dict(news=list(news), factors=list(factors), sectors=sectors or {}, us=list(us), runs=list(runs), taiex=tx)
     view, seen = [], set()
     for t in sorted(trades, key=lambda t: t["id"]):
@@ -425,10 +432,12 @@ def collect(sb, day):
         r = sb.table("system_config").select("config_value").eq("config_key", k).limit(1).execute().data
         v = r[0]["config_value"] if r else {}
         return json.loads(v) if isinstance(v, str) and v.strip() else (v or {})
+    from system_scheduler import _TW_MARKET_CLOSED_2026 as closed   # 與排程同一份休市清單
     snap = "symbol,trade_date,close_price,trading_volume"
     # 個股歷史（均線、近高）＋訊號日前後的全市場截面（產業漲跌）
     prices = list(pages(lambda: sb.table("twse_market_snapshot").select(snap).in_("symbol", syms).gte("trade_date", back(230)).lte("trade_date", day)
                         .order("trade_date").order("symbol"))) if syms else []
+    prices = [r for r in prices if d10(r["trade_date"]) not in closed]
     ds = sorted({d10(r["trade_date"]) for r in prices})
     want = {day}
     for t in decs:
@@ -450,7 +459,7 @@ def collect(sb, day):
                          .lte("brief_date", day).order("brief_date")) if isinstance(r.get("brief"), dict) and r["brief"].get("us_line")]
     runs = list(pages(lambda: sb.table("system_run_log").select("run_date,stage,note,created_at").in_("stage", ["gate", "bt_nightly"]).gte("run_date", first)
                       .lte("run_date", day).order("id")))
-    return review(day, trades, [cfg("taiex_last")], news, prices, factors, (cfg("sector_map_v1") or {}).get("map") or {}, us, runs)
+    return review(day, trades, [cfg("taiex_last")], news, prices, factors, (cfg("sector_map_v1") or {}).get("map") or {}, us, runs, closed)
 
 
 def save(sb, report):
