@@ -3381,7 +3381,7 @@ def process_mops_csv(uploaded_files):
             season_end_map = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
             m, d = season_end_map.get(season, (12, 31))
             quarter_end = date(year_ad, m, d)
-            disclosure_est = quarter_end + timedelta(days=45)
+            _, disclosure_est = _wc._mops_quarter_dates(year_roc, season)
             for rec in file_records:
                 rec['quarter_end_date'] = quarter_end.isoformat()
                 rec['disclosure_date_est'] = disclosure_est.isoformat()

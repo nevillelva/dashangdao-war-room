@@ -482,8 +482,8 @@ def evaluate_exit(rows, entry_price, tp, sl, hold):
     E = float(entry_price)
     for k, (dt, r) in enumerate(rows.iterrows()):
         o, h, l, c = float(r["Open"]), float(r["High"]), float(r["Low"]), float(r["Close"])
-        hit_sl = (l / E - 1) <= -sl
-        hit_tp = (h / E - 1) >= tp
+        hit_sl = (l / E - 1) <= -sl + 1e-12
+        hit_tp = (h / E - 1) >= tp - 1e-12
         if hit_sl:
             gross = min(-sl, (o / E - 1) if k > 0 else -sl)
             reason = "stop_loss"

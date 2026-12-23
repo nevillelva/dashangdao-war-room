@@ -7637,7 +7637,7 @@ def stage_mops_balance_sheet_backfill(sb):
             season_end_map = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
             m, d = season_end_map[rec['season']]
             quarter_end = date(year_ad, m, d)
-            disclosure_est = quarter_end + timedelta(days=45)
+            _, disclosure_est = _mops_quarter_dates(rec['year_roc'], rec['season'])
             try:
                 sb.table("mops_financial_snapshot").upsert({
                     "symbol": sym, "year_roc": rec['year_roc'], "season": rec['season'],
@@ -7767,7 +7767,7 @@ def stage_mops_income_statement_backfill(sb):
             season_end_map = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
             m, d = season_end_map[rec['season']]
             quarter_end = date(year_ad, m, d)
-            disclosure_est = quarter_end + timedelta(days=45)
+            _, disclosure_est = _mops_quarter_dates(rec['year_roc'], rec['season'])
             try:
                 sb.table("mops_financial_snapshot").upsert({
                     "symbol": sym, "year_roc": rec['year_roc'], "season": rec['season'],
@@ -13126,7 +13126,7 @@ def stage_mops_financial_scan(sb, year_roc=None, season=None):
     _ok, _fail = 0, 0
     try:
         with contextlib.redirect_stdout(_diag_buf):
-            batch = fetch_mops_financial_batch(market='sii')
+            batch = fetch_mops_financial_batch(market='sii', year_roc=year_roc, season=season)
     except Exception as e:
         batch = {}
         print(f"[MOPS財報排程] 整批請求失敗：{type(e).__name__}: {e}")
@@ -13156,7 +13156,7 @@ def stage_mops_financial_scan(sb, year_roc=None, season=None):
     _bs_ok, _bs_fail = 0, 0
     try:
         with contextlib.redirect_stdout(_diag_buf):
-            bs_batch = fetch_mops_balance_sheet_batch(market='sii')
+            bs_batch = fetch_mops_balance_sheet_batch(market='sii', year_roc=year_roc, season=season)
     except Exception as e:
         bs_batch = {}
         print(f"[MOPS資產負債表排程] 整批請求失敗：{type(e).__name__}: {e}")
@@ -13290,7 +13290,7 @@ def stage_diag_bs_backfill_symbol(sb):
             season_end_map = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
             m, d = season_end_map[rec['season']]
             quarter_end = date(year_ad, m, d)
-            disclosure_est = quarter_end + timedelta(days=45)
+            _, disclosure_est = _mops_quarter_dates(rec['year_roc'], rec['season'])
             _payload = {
                 "symbol": sym, "year_roc": rec['year_roc'], "season": rec['season'],
                 "quarter_end_date": quarter_end.isoformat(),

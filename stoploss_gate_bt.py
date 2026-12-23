@@ -81,9 +81,9 @@ def simulate_trade(o, h, l, c, e, tp, sl, hold=HOLD, cost_pct=None):
         oi, hi, li, ci = float(o[i]), float(h[i]), float(l[i]), float(c[i])
         if not all(np.isfinite(x) for x in (oi, hi, li, ci)):
             return None
-        if li / E - 1 <= -sl:
+        if li / E - 1 <= -sl + 1e-12:
             gross, why = (min(-sl, oi / E - 1) if k > 0 else -sl), "stop_loss"
-        elif hi / E - 1 >= tp:
+        elif hi / E - 1 >= tp - 1e-12:
             gross, why = (max(tp, oi / E - 1) if k > 0 else tp), "take_profit"
         elif k >= hold - 1:
             gross, why = ci / E - 1, "time_stop"
