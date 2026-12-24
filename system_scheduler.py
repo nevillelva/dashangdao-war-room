@@ -12509,6 +12509,34 @@ def stage_broker_style(sb):
                    f"分點型態彙總寫入{n}列")
 
 
+def stage_tpex_close_sync(sb):
+    """【R72】上櫃每日收盤（tpex_close.py）→ official_open_data dataset=close_otc。只手動觸發；
+    環境變數 TPEX_CLOSE_DRY=1 只驗證不寫入。非 200 即停、不重試。公開日誌只印數量。"""
+    import requests as _rq
+    import tpex_close as _tc
+    today = datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d")
+    dry = os.environ.get("TPEX_CLOSE_DRY") == "1"
+
+    def _fetch():
+        r = _rq.get(_tc.URL, headers={"Accept": "application/json", "User-Agent": "warroom-research/1.0"},
+                    timeout=45, allow_redirects=False)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        return r.json()
+
+    try:
+        res = _tc.sync(sb, _fetch, today,
+                       lambda iso: is_trading_day(datetime.strptime(iso, "%Y-%m-%d").replace(tzinfo=TAIPEI_TZ)), dry=dry)
+    except Exception as e:  # noqa: BLE001
+        res = {"status": "error", "reason": type(e).__name__}
+    note = " ".join(f"{k}={v}" for k, v in res.items())
+    print(f"[上櫃收盤] {note}")
+    ok = res["status"] in ("filled", "already_ok", "dry")
+    _log_stage_run(sb, "tpex_close_sync", today, res.get("n", 0), res.get("written", 0),
+                   "normal" if ok else "warning", note[:300])
+    return res
+
+
 def stage_tpex_broker_sync(sb):
     """【2026-10-12】櫃買 OpenAPI 熱門股證券商進出排行（分點補充，總公司層級）。每日 1 次，驗證後寫 tpex_broker_top。"""
     import tpex_broker_top as TB
@@ -16823,7 +16851,7 @@ def main():
     print(f"🏷️ {SCHEDULER_VERSION}")
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", required=True,
-                        choices=["focus_list_build", "focus_track", "provisional_eval", "conflict_bt", "c8_card_split", "c8_mkt_bt", "c8_intraday_mkt", "cmd_playbook_bt", "hot_zone_bt", "wave_screen_5y", "counter_replay", "c6_track", "chuan_stop_bt", "short_open_card", "tail_prep", "tp_snap", "intraday_timing_bt", "intraday_combo_bt", "focus_tail_check", "mdj_archive", "close_backfill", "overnight_bt", "dt_broker_backfill", "price_verify", "broker_event_backfill", "card3_accept", "fm_cache_fill", "intraday_hist_backfill", "intraday_hist_analyze", "signal", "overnight_scan", "gate", "morning_exit", "time_stop_check",
+                        choices=["focus_list_build", "focus_track", "provisional_eval", "conflict_bt", "c8_card_split", "c8_mkt_bt", "c8_intraday_mkt", "cmd_playbook_bt", "hot_zone_bt", "wave_screen_5y", "counter_replay", "c6_track", "chuan_stop_bt", "short_open_card", "tail_prep", "tp_snap", "intraday_timing_bt", "intraday_combo_bt", "focus_tail_check", "mdj_archive", "close_backfill", "tpex_close_sync", "overnight_bt", "dt_broker_backfill", "price_verify", "broker_event_backfill", "card3_accept", "fm_cache_fill", "intraday_hist_backfill", "intraday_hist_analyze", "signal", "overnight_scan", "gate", "morning_exit", "time_stop_check",
                                 "nightly_analysis_report", "tail_entry", "health",
                                 "big_holder", "broker_flows", "broker_backfill", "broker_style", "disposal_watch", "threshold_calibration",
                                 "filter_backtest", "intraday_kbar", "intraday_snap", "diag_kbars_compare", "score_ab_compare",
@@ -17141,6 +17169,8 @@ def _dispatch_stage_body(sb, args):
         stage_overnight_bt(sb)
     elif args.stage == "close_backfill":
         run_close_backfill(sb, "-手動")
+    elif args.stage == "tpex_close_sync":
+        stage_tpex_close_sync(sb)
     elif args.stage == "intraday_execute":
         stage_intraday_execute(sb)
     elif args.stage == "intraday_force_exit":
