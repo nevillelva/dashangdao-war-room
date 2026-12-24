@@ -447,7 +447,7 @@ def load_symbol(sb, sym, datasets=None, days=60):
     out = {}
     since = (dt.date.today() - dt.timedelta(days=days)).isoformat()
     try:
-        q = sb.table(TABLE).select("dataset,data_date,payload").eq("symbol", sym).gte("data_date", since).order("data_date", desc=True).limit(80)
+        q = sb.table(TABLE).select("dataset,data_date,payload").eq("symbol", sym).neq("dataset", "close_otc").gte("data_date", since).order("data_date", desc=True).limit(80)
         rows = q.execute().data or []
     except Exception:
         return out
