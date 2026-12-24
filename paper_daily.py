@@ -18,7 +18,7 @@ from datetime import date, datetime, timedelta, timezone
 import ledger_stats as ls
 
 TZ = timezone(timedelta(hours=8))
-PREFIX = "paper_review_v1_"
+TABLE, PREFIX = "ui_selftest_reports", "paper_daily:"     # 私有表；策略結果不寫 system_config
 CUTOFF = "23:00"          # 當日檢討的資料截止（台北）
 US_MAX_AGE_H = 100         # 美股資料最舊容許（涵蓋週末加一天假日）
 NEWS_DAYS = 3
@@ -393,7 +393,7 @@ def review(day, trades, index=(), news=(), prices=(), factors=(), sectors=None, 
         n, v = m["筆數"], m["扣成本損益"]
         stats.append({"類別": b, "策略": tag, "筆數": n, "勝": m["勝"], "勝率%": m["勝率%"], "扣成本勝率%": m["扣成本勝率%"], "帳面損益": m["損益"], "扣成本損益": v,
                       "檢討": "累積樣本" if n < 10 else "檢查虧損來源" if v < 0 else "保留觀察"})
-    return {"版本": 2, "日期": day, "資料截止": cut.isoformat(), "大盤": {"漲跌%": num(tx.get("change_pct")), "收盤": num(tx.get("close")), "來源": tx.get("src")},
+    return {"版本": 3, "日期": day, "資料截止": cut.isoformat(), "大盤": {"漲跌%": num(tx.get("change_pct")), "收盤": num(tx.get("close")), "來源": tx.get("src")},
             "美股（當日開盤前）": _us_at(c["us"], at(day, "09:00")), "缺漏": flags,
             "當日彙總": {"平倉筆數": len(p["performance"]), "影子單筆數": len(p["shadow"]), "勝": tot["勝"] if tot else 0, "負": tot["負"] if tot else 0,
                      "帳面損益": tot["損益"] if tot else 0, "扣成本損益": tot["扣成本損益"] if tot else 0, "續抱": sum(x["狀態"] in ("續抱", "進場") for x in live)},
@@ -462,12 +462,70 @@ def collect(sb, day):
     return review(day, trades, [cfg("taiex_last")], news, prices, factors, (cfg("sector_map_v1") or {}).get("map") or {}, us, runs, closed)
 
 
-def save(sb, report):
-    """同一日期覆寫同一個鍵（重跑不重複）；經 config_guard，被拒就失敗。"""
-    from system_scheduler import set_config
+class ReadOnly:
+    """唯讀預覽用連線：任何寫入一律拒絕。"""
+    read_only = True
+
+    def __init__(self, sb):
+        self._sb = sb
+
+    def table(self, t):
+        return _ReadQuery(self._sb.table(t))
+
+
+class _ReadQuery:
+    def __init__(self, q):
+        self._q = q
+
+    def __getattr__(self, name):
+        if name in ("insert", "update", "upsert", "delete"):
+            raise RuntimeError("唯讀預覽不得寫入")
+        a = getattr(self._q, name)
+        if not callable(a):
+            return a
+
+        def call(*args, **kw):
+            r = a(*args, **kw)
+            return r if name == "execute" else _ReadQuery(r)
+        return call
+
+
+def _ids(sb, key):
+    return [r["id"] for r in (sb.table(TABLE).select("id").eq("summary", key).order("id").execute().data or [])]
+
+
+def load_report(sb, day):
+    r = sb.table(TABLE).select("report").eq("summary", PREFIX + day).order("id").limit(1).execute().data
+    return r[0]["report"] if r else None
+
+
+def save(sb, report, run_id=""):
+    """只寫私有表 ui_selftest_reports：同一檢討日覆寫同一列（重跑不重複），寫完回讀；不符就失敗。"""
+    if getattr(sb, "read_only", False) or report.get("預覽"):
+        raise RuntimeError("預覽不寫入")
     day = date.fromisoformat(report["日期"]).isoformat()
-    if not set_config(sb, PREFIX + day, json.dumps(report, ensure_ascii=False, allow_nan=False)):
-        raise RuntimeError("review write refused")
+    json.dumps(report, allow_nan=False)
+    key = PREFIX + day
+    row = {"run_id": str(run_id), "summary": key, "report": report}
+    ids = _ids(sb, key)
+    if ids:
+        sb.table("ui_selftest_reports").update(row).eq("id", ids[0]).execute()
+        for extra in ids[1:]:
+            sb.table("ui_selftest_reports").delete().eq("id", extra).execute()
+    else:
+        sb.table("ui_selftest_reports").insert(row).execute()
+    if len(_ids(sb, key)) != 1 or load_report(sb, day) != json.loads(json.dumps(report)):
+        raise RuntimeError("review write not verified")
+
+
+def forward_section(sb, day, day_input, activation, today, closed):
+    """三帳前瞻段。拒絕推進時不擋當日檢討；本日已有帳本就原樣保留。"""
+    import paper_forward as pf
+    try:
+        return pf.section(sb, day, day_input, activation, today, closed)
+    except pf.A.ReplayNeeded as e:
+        old = (load_report(sb, day) or {}).get("前瞻") or {}
+        return old if old.get("帳") else {"版本": pf.VERSION, "狀態": "拒絕推進", "原因": str(e)}
 
 
 # ---------------------------------------------------------------- 呈現
@@ -530,11 +588,11 @@ def render(sb, st):
     with st.expander("模擬倉每日檢討", expanded=True):
         when = st.date_input("檢討日", value=(datetime.now(TZ) - timedelta(hours=23)).date(), key="paper_review_day")
         try:
-            a = sb.table("system_config").select("config_value").eq("config_key", PREFIX + when.isoformat()).limit(1).execute().data
-            if not a:
+            r = load_report(sb, when.isoformat())
+            if not r or "當日彙總" not in r:
                 st.info("這一天還沒有檢討報告（排程尚未啟用，或當日無交易）。")
                 return
-            r = json.loads(a[0]["config_value"])
+            f = r.get("前瞻") or {}
             s, u = r["當日彙總"], r["美股（當日開盤前）"]
             st.caption(r["說明"])
             m = st.columns(4)
@@ -551,6 +609,9 @@ def render(sb, st):
                 k = st.selectbox("逐筆檢討", range(len(allx)), format_func=lambda i: f"{allx[i]['代碼']} {allx[i]['名稱'] or ''}｜{allx[i]['狀態']}｜{allx[i]['類別']}", key="paper_review_pick")
                 st.dataframe([{"項目": a_, "內容": str(b_)} for a_, b_ in detail_rows(allx[k])], hide_index=True, width="stretch",
                              column_config={"內容": st.column_config.TextColumn(width="large")})
+            st.write(f"三帳前瞻｜{f.get('狀態', '尚未啟用')}｜起算日 {f.get('起算日') or '未啟用'}")
+            if f.get("彙總"):
+                st.dataframe(list(f["彙總"].values()), hide_index=True, width="stretch")
             st.write("近 90 日已平倉策略")
             st.dataframe(r["近90日"], hide_index=True, width="stretch")
             st.write("對照試算｜事後診斷，不自動套用")
@@ -563,26 +624,49 @@ def render(sb, st):
 
 
 def main():
-    """手動執行入口。公開日誌只印日期與筆數，不印代號與損益。"""
+    """手動執行入口。公開日誌只印日期與筆數，不印代號與損益。
+
+    REVIEW_WRITE=1 才寫入私有表；否則唯讀預覽（REVIEW_OUT 可指定把報告存成本機檔）。
+    FORWARD_INPUT＝當日訊號／行情輸入 JSON（私有產生器提供）；FORWARD_ACTIVATION＝三帳啟用日（只在首次啟用需要）。
+    REVIEW_ARCHIVE=1 另存一份到私有 Storage（45 天清理之外）。
+    """
     import os
     from supabase import create_client
-    day = os.environ.get("REVIEW_DAY", "").strip() or (datetime.now(TZ) - timedelta(hours=23)).date().isoformat()
+    import paper_forward as pf
+    env = lambda k: os.environ.get(k, "").strip()
+    today = datetime.now(TZ).date().isoformat()
+    day = env("REVIEW_DAY") or (datetime.now(TZ) - timedelta(hours=23)).date().isoformat()
     if date.fromisoformat(day).weekday() > 4:
         print("週末，不產生")
         return 0
     try:
+        from system_scheduler import _TW_MARKET_CLOSED_2026 as closed
         sb = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_KEY"])
+        write = env("REVIEW_WRITE") == "1"
+        if not write:
+            sb = ReadOnly(sb)
         r = collect(sb, day)
-        if r["大盤"]["漲跌%"] is None and not r["當日彙總"]["平倉筆數"] and not any(x["狀態"] == "進場" for x in r["交易"]):
+        day_input = None
+        if env("FORWARD_INPUT"):
+            with open(env("FORWARD_INPUT"), encoding="utf-8") as f:
+                day_input = json.load(f)
+        r["前瞻"] = forward_section(sb, day, day_input, env("FORWARD_ACTIVATION") or None, today, closed)
+        if day_input is None and r["大盤"]["漲跌%"] is None and not r["當日彙總"]["平倉筆數"] and not any(x["狀態"] == "進場" for x in r["交易"]):
             print("當日無確認收盤也無交易異動，不寫入")
             return 0
-        if os.environ.get("REVIEW_WRITE") == "1":
-            save(sb, r)
+        if env("REVIEW_OUT"):
+            with open(env("REVIEW_OUT"), "w", encoding="utf-8") as f:
+                json.dump(r, f, ensure_ascii=False, indent=1)
+        if write:
+            save(sb, r, env("GITHUB_RUN_ID"))
+            if env("REVIEW_ARCHIVE") == "1":
+                import db_archive
+                pf.archive(db_archive.storage_from_env(), r)
     except Exception as e:  # noqa: BLE001
         print(f"每日檢討失敗：{type(e).__name__}")
         return 1
-    print(f"每日檢討 {day}｜交易 {len(r['交易'])}｜掛單 {len(r['次日掛單'])}｜缺漏 {len(r['缺漏'])}｜{'已寫入' if os.environ.get('REVIEW_WRITE') == '1' else '預覽未寫入'}")
-    return 0
+    print(f"每日檢討 {day}｜交易 {len(r['交易'])}｜掛單 {len(r['次日掛單'])}｜缺漏 {len(r['缺漏'])}｜前瞻 {r['前瞻']['狀態']}｜{'已寫入' if write else '預覽未寫入'}")
+    return 2 if r["前瞻"]["狀態"] == "拒絕推進" else 0
 
 
 if __name__ == "__main__":

@@ -150,37 +150,76 @@ def test_shadow_and_concentration():
 
 
 class DB:
-    """只支援 collect() 用到的查詢；記錄讀過的表與所有寫入。"""
+    """記憶體假庫：支援 collect()／save() 用到的查詢，記錄所有寫入（表, 動作）。"""
     def __init__(self, data):
-        self.src, self.writes, self.f = data, [], []
+        self.src, self.writes, self.nid = data, [], 0
 
     def table(self, t):
-        q = type(self)(self.src); q.writes, q.t, q.rows = self.writes, t, list(self.src.get(t, []))
-        return q
+        return Q(self, t)
 
-    def eq(self, k, v):
-        self.rows = [r for r in self.rows if r.get(k) == v]; return self
 
-    def in_(self, k, v):
-        self.rows = [r for r in self.rows if r.get(k) in v]; return self
+class Q:
+    def __init__(self, db, t):
+        self.db, self.t, self.rows, self.mode, self.row, self.flt = db, t, list(db.src.setdefault(t, [])), "select", None, []
 
-    def gte(self, k, v):
-        self.rows = [r for r in self.rows if str(r.get(k)) >= v]; return self
+    def _f(self, fn):
+        self.rows = [r for r in self.rows if fn(r)]
+        return self
 
-    def lte(self, k, v):
-        self.rows = [r for r in self.rows if str(r.get(k)) <= v]; return self
+    def eq(self, k, v): return self._f(lambda r: r.get(k) == v)
+    def in_(self, k, v): return self._f(lambda r: r.get(k) in v)
+    def gte(self, k, v): return self._f(lambda r: str(r.get(k)) >= v)
+    def lte(self, k, v): return self._f(lambda r: str(r.get(k)) <= v)
+    def lt(self, k, v): return self._f(lambda r: str(r.get(k)) < v)
+    def gt(self, k, v): return self._f(lambda r: str(r.get(k)) > v)
+    def like(self, k, v): return self._f(lambda r: str(r.get(k)).startswith(v.rstrip("%")))
+
+    def order(self, k, desc=False):
+        if desc:
+            self.rows = sorted(self.rows, key=lambda r: str(r.get(k)), reverse=True)
+        return self
+
+    def limit(self, n):
+        self.rows = self.rows[:n]
+        return self
 
     def range(self, a, b):
-        self.rows = self.rows[a:b + 1]; return self
+        self.rows = self.rows[a:b + 1]
+        return self
 
     def select(self, *a): return self
-    order = limit = overlaps = lambda self, *a, **k: self
+    def overlaps(self, *a): return self
 
-    def upsert(self, r, on_conflict=None):
-        self.writes.append((self.t, on_conflict, r)); return self
+    def insert(self, r):
+        self.mode, self.row = "insert", r
+        return self
+
+    def update(self, r):
+        self.mode, self.row = "update", r
+        return self
+
+    def upsert(self, r, **k):
+        self.mode, self.row = "upsert", r
+        return self
+
+    def delete(self):
+        self.mode = "delete"
+        return self
 
     def execute(self):
-        return SimpleNamespace(data=self.rows)
+        if self.mode != "select":
+            self.db.writes.append((self.t, self.mode))
+            data = self.db.src[self.t]
+            if self.mode == "insert":
+                self.db.nid += 1
+                data.append(json.loads(json.dumps({"id": self.db.nid, **self.row})))
+            elif self.mode == "update":
+                for r in self.rows:
+                    r.update(json.loads(json.dumps(self.row)))
+            elif self.mode == "delete":
+                self.db.src[self.t] = [r for r in data if r not in self.rows]
+            return SimpleNamespace(data=[])
+        return SimpleNamespace(data=json.loads(json.dumps(self.rows)))
 
 
 def database():
@@ -198,19 +237,41 @@ def test_collect_and_save_idempotent():
     assert a == b and len(a["交易"]) == 2 and a["大盤"]["漲跌%"] == -3
     x = item(a)
     assert x["美股"]["進場前"]["內容"] == "費半 +1%" and x["美股"]["決策前"] is None and x["大盤環境"] == ["22:16 bt_nightly：寬度41%"]
-    P.save(db, a); P.save(db, a)
-    assert {(t, k, r["config_key"]) for t, k, r in db.writes} == {("system_config", "config_key", "paper_review_v1_" + D3)}
+    assert not db.writes                                      # 蒐集只讀
     assert "事後資訊（不可當進場原因）" in P.to_markdown(a)
 
 
-def test_save_fails_closed():
-    from unittest.mock import patch
-    with patch("config_guard.guard_write", return_value=False):
-        try:
-            P.save(object(), {"日期": D3})
-        except RuntimeError:
-            return
-    raise AssertionError("must fail closed")
+def test_save_private_table_only_and_overwrites():
+    db = database()
+    a = P.collect(db, D3)
+    P.save(db, a, "run1"); P.save(db, a, "run2")
+    rows = db.src["ui_selftest_reports"]
+    assert len(rows) == 1 and rows[0]["summary"] == "paper_daily:" + D3 and rows[0]["report"] == a and rows[0]["run_id"] == "run2"
+    assert {t for t, _ in db.writes} == {"ui_selftest_reports"}          # 不寫 system_config、不寫交易
+    assert P.load_report(db, D3) == a and P.load_report(db, D2) is None
+    rows.append({"id": 99, "summary": "paper_daily:" + D3, "report": {}})     # 併發殘留的重複列：重跑後收斂成一筆
+    P.save(db, a)
+    assert [r["id"] for r in db.src["ui_selftest_reports"]] == [rows[0]["id"]]
+    assert not any(w == ("system_config", m) for w in db.writes for m in ("insert", "update", "upsert", "delete"))
+
+
+def test_preview_cannot_write():
+    db = database()
+    ro = P.ReadOnly(db)
+    r = P.collect(ro, D3)
+    assert len(r["交易"]) == 2
+    try:
+        P.save(ro, r)
+    except RuntimeError:
+        assert not db.writes
+    else:
+        raise AssertionError("唯讀預覽不得寫入")
+    try:
+        P.save(db, {**r, "預覽": True})
+    except RuntimeError:
+        assert not db.writes
+        return
+    raise AssertionError("預覽報告不得寫入")
 
 
 def test_viewer_sees_nothing():
@@ -225,7 +286,7 @@ def test_viewer_sees_nothing():
         P.render(Boom(), UI())
     # 就算直接查，唯讀用的連線也讀不到報告鍵
     import dashangdao_helpers as h
-    assert not any(k.startswith("paper_review") or "paper_review_v1_" + D3 == k for k in h.VIEWER_CONFIG_KEYS)
+    assert P.TABLE == "ui_selftest_reports" and not any(k.startswith("paper_") for k in h.VIEWER_CONFIG_KEYS)
 
 
 def _app():
@@ -234,12 +295,12 @@ def _app():
     import test_paper_daily as T
     r = P.review(T.D3, [T.bt(select_reason="哨兵理由"), T.bt(2, status="holding", exit_date=None, realized_pnl=None)], **T.ctx(news=[T.news("哨兵新聞", T.tpe(T.D0, "20:00"))]))
 
-    class C(T.DB):
-        def eq(self, k, v):
-            if str(v).startswith(P.PREFIX):
-                self.rows = [dict(config_value=T.json.dumps(r, ensure_ascii=False))]
-            return self
-    P.render(C(dict(system_config=[])), st)
+    class Any(T.DB):
+        def table(self, t):
+            q = T.Q(self, t)
+            q.eq = lambda k, v: q
+            return q
+    P.render(Any({P.TABLE: [{"id": 1, "summary": "paper_daily:x", "report": r}]}), st)
 
 
 def test_ui_admin_vs_viewer():
