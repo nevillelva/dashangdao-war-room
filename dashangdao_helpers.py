@@ -4954,11 +4954,11 @@ def render_sector_winrate_panel(by_sector, ref):
                     name = lab
                 else:
                     name = "🔴做多（舊評分規則）" if r["side"] == "long" else "🔵做空"
-                rows.append({"方向": name, "族群": r["sector"], "筆數": r["n"], "勝率%": r["win_pct"],
-                             "平均報酬%": r["avg_roi_pct"], "樣本": "⚠️太少" if r["n"] < 10 else ""})
+                rows.append({"方向": name, "族群": r["sector"], "筆數": r["n"], "扣成本勝率%": r["win_pct"],
+                             "扣成本平均報酬%": r["avg_roi_pct"], "樣本": "⚠️太少" if r["n"] < 10 else ""})
         st.markdown("**模擬倉已實現實績（依族群）**")
         if rows:
-            st.dataframe(_style_pnl_columns(pd.DataFrame(rows), ['平均報酬%']), width="stretch", hide_index=True)
+            st.dataframe(_style_pnl_columns(pd.DataFrame(rows), ['扣成本平均報酬%']), width="stretch", hide_index=True)
             st.caption("模擬倉只有約一個月、單一盤勢；每個族群多半只有個位數筆數，「⚠️太少」者勝率不具參考價值。"
                        "要看較可靠的族群勝率，請看下方「近 2 年回測參考」。")
         else:
@@ -4990,22 +4990,29 @@ def render_sector_winrate_panel(by_sector, ref):
                    "樣本數少（尤其做空）時請勿單看勝率。")
 
 
+def _net_roi_rows(rows):
+    """【R72】族群統計一律用扣成本報酬；算不出扣成本值的列略過，不拿帳面值混入。回傳複本。"""
+    import ledger_stats as _ls
+    return [{**r, "realized_roi": v} for r, v in ((r, _ls.net_roi(r)) for r in rows or []) if v is not None]
+
+
 def sector_winrate_table(rows):
     """已實現交易(list of dict：symbol/side/realized_roi)依『族群×方向』統計，回傳可直接顯示的列。失敗回空 list。"""
     try:
-        out = _sector.winrate_by_sector(rows, get_sector_map())
+        out = _sector.winrate_by_sector(_net_roi_rows(rows), get_sector_map())
     except Exception as e:
         print(f"[族群勝率] 統計失敗：{type(e).__name__}: {e}")
         return []
     return [{"方向": "🔴做多" if r["side"] == "long" else "🔵做空", "族群": r["sector"], "筆數": r["n"],
-             "勝率%": r["win_pct"], "平均報酬%": r["avg_roi_pct"], "樣本": "⚠️太少" if r["n"] < 10 else ""} for r in out]
+             "扣成本勝率%": r["win_pct"], "扣成本平均報酬%": r["avg_roi_pct"], "樣本": "⚠️太少" if r["n"] < 10 else ""} for r in out]
 
 
 def _by_sector_safe(old_closed, bt_closed):
     """已實現交易依『族群×方向』統計（不混全體市場）。任何失敗回空，不影響原本績效統計。"""
     try:
         smap = get_sector_map()
-        return {'old': _sector.winrate_by_sector(old_closed, smap), 'bt': _sector.winrate_by_sector(bt_closed, smap)}
+        return {'old': _sector.winrate_by_sector(_net_roi_rows(old_closed), smap),
+                'bt': _sector.winrate_by_sector(_net_roi_rows(bt_closed), smap)}
     except Exception as e:
         print(f"[族群勝率] 統計失敗（不影響績效表）：{type(e).__name__}: {e}")
         return {'old': [], 'bt': []}

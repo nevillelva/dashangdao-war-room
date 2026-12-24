@@ -6827,7 +6827,7 @@ if nav_section == "策略回測":
                         _sec_tbl = sector_winrate_table(_wr_rows)
                         if _sec_tbl:
                             st.markdown("**依族群（做多／做空分開）**")
-                            st.dataframe(_style_pnl_columns(pd.DataFrame(_sec_tbl), ['平均報酬%']), width="stretch", hide_index=True)
+                            st.dataframe(_style_pnl_columns(pd.DataFrame(_sec_tbl), ['扣成本平均報酬%']), width="stretch", hide_index=True)
                             st.caption("各族群樣本多半很少（⚠️太少＝不足10筆）；較可靠的族群勝率請看『系統模擬倉績效 → 依族群看勝率』的近2年回測參考。")
                         _caption = (f"統計範圍：波段/當沖已平倉紀錄共 {len(_wr_rows)} 筆"
                                   f"+ 隔日沖已出場紀錄共 {len(_of_rows)} 筆。主欄是『扣成本』（推估，未含最低手續費與實際借券費）；『帳面』欄只供對帳，"

@@ -595,7 +595,7 @@ def render(sb, st):
             f = r.get("前瞻") or {}
             s, u = r["當日彙總"], r["美股（當日開盤前）"]
             st.caption(r["說明"])
-            m = st.columns(4)
+            m = [*st.columns(2), *st.columns(2)]   # 四欄一排在 1440 寬會把勝負數截成刪節號
             m[0].metric("加權指數", _v(r["大盤"]["漲跌%"], "%"))
             m[1].metric("平倉（勝／負）", f"{s['平倉筆數']}（{s['勝']}／{s['負']}）")
             m[2].metric("扣成本損益", _v(s["扣成本損益"]))
