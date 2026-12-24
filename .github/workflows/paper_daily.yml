@@ -35,7 +35,7 @@ jobs:
           python-version: '3.11'
           cache: pip
       - run: pip install -r requirements.txt
-      - run: python test_ledger_stats.py && python test_paper_daily.py
+      - run: python test_ledger_stats.py && python test_paper_accounts.py && python test_paper_daily.py && python test_paper_forward.py
       - run: python paper_daily.py
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
