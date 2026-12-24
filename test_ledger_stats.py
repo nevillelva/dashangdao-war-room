@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """ledger_stats 單一統計口徑測試。全部是合成資料，不含任何真實交易。直接執行：python3 test_ledger_stats.py"""
+import json
 import sys
 import ledger_stats as L
 
@@ -92,6 +93,65 @@ def test_report_rows():
     assert [(r["類別"], r["觸發方式"]) for r in out] == [("舊波段做多", "自動"), ("舊波段做空", "自動"), ("新波段做多", "自動"), ("當沖做多", "手動測試"),
                                                ("當沖影子單做多（不計績效）", "自動")], out
     assert out[2]["損益口徑"] == "已扣成本" and out[0]["損益口徑"] == "未扣成本"
+
+
+def test_net_is_idempotent():
+    once = L.net_rows([T(1)])
+    assert once[0]["realized_pnl"] == 10000 - 585
+    for again in (L.net_rows(once), L.net_rows(json.loads(json.dumps(once)))):   # 重複正規化／重新匯入只扣一次
+        assert again[0]["realized_pnl"] == once[0]["realized_pnl"] and again[0]["realized_roi"] == once[0]["realized_roi"]
+    s = L.summarize(once)
+    assert s["扣成本損益"] == 10000 - 585 and s["損益"] == 10000            # 帳面仍是原值，供對帳
+
+
+def test_missing_fee_field_never_mixes_gross():
+    rows = [T(1), T(2, shares=None), T(3, tt="brand_new"), T(4, tt="swing_bt", shares=None)]
+    ok, missing = L.net_split(rows)
+    assert [r["id"] for r in ok] == [1, 4]                                   # 已扣費者不需股數
+    assert [(r["id"], r["fee_basis"]) for r in missing] == [(2, "無法扣費：缺進價或股數"), (3, "無法扣費：類別或方向不明")]
+    assert [r["id"] for r in L.net_rows(rows)] == [1, 4]
+    assert [r["fee_basis"] for r in ok] == ["推估扣費", "帳面已扣"]
+    s = L.summarize(rows)
+    assert s["扣成本損益"] is None and s["扣成本涵蓋"] == "2/4" and "缺進價或股數 1 筆" in s["扣成本缺漏"] and "類別或方向不明 1 筆" in s["扣成本缺漏"]
+    assert L.summarize([T(1)])["扣成本缺漏"] == ""
+
+
+def test_net_view_one_source():
+    rows = [T(1, ex="2026-01-06", xp=110), T(2, ex="2026-01-07", xp=100.2, en="2026-10-13"), T(3, ex="2026-01-08", shares=None)]
+    v = L.net_view(rows)
+    assert (v["母體筆數"], v["涵蓋筆數"]) == (3, 2) and v["勝率%"] == 50.0      # 毛利 0.2% 扣費後是輸
+    assert v["損益"] == round((10000 - 585) + (200 - 585))
+    assert [x["cum_pnl"] for x in v["曲線"]] == [9415, 9030] and v["最大回撤"] == 385
+    assert v["帳面損益"] == 20200 and v["平均報酬%"] == round(((10 - .585) + (.2 - .585)) / 2, 2) and "缺進價或股數 1 筆" in v["缺漏"]
+    assert L.net_view([])["勝率%"] is None
+
+
+def test_open_position_roi_is_net():
+    assert abs(L.net_open_roi(T(1), 2.0) - (2 - .585)) < 1e-9
+    assert abs(L.net_open_roi(T(1, tt="swing_bt"), 2.0) - (2 - .585)) < 1e-9   # 未平倉時帳面尚未扣任何費用
+    assert L.net_open_roi(T(1, tt="brand_new"), 2.0) is None
+
+
+def test_report_rows_net_first():
+    keys = list(L.report_rows([T(1)])[0])
+    assert keys.index("扣成本勝率%") < keys.index("帳面勝率%") and keys.index("扣成本損益") < keys.index("帳面損益")
+    assert "勝率%" not in keys and "損益" not in keys                           # 不再有未標示毛淨的欄名
+
+
+def test_risk_inputs_all_net():
+    sys_rows = [T(1), T(2, shares=None)]
+    manual = [{"symbol": "9999", "side": "long", "entry_price": 10, "exit_price": 11, "qty": 1, "realized_pnl": 900, "realized_roi": 9.0,
+               "exit_date": "2026-01-09"}]                                   # 手動紀錄寫入時已扣手續費與稅
+    held = [T(3, status="holding"), T(4, side="short", status="holding"), T(5, tt="brand_new", status="holding"), T(6, status="holding")]
+    price = {"1003": 102.0, "1004": 98.0, "1005": 102.0}                      # 1006 沒有即時價
+    d = L.risk_inputs("系統模擬倉", sys_rows, manual, held, price)
+    assert [t["realized_pnl"] for t in d["trades"]] == [9415]
+    assert [round(x["realized_roi"], 3) for x in d["open"]] == [round(2 - .585, 3), round(2 - .685, 3)]
+    assert "缺進價或股數 1 筆" in d["note"] and "持倉 1 檔類別不明" in d["note"] and "持倉 1 檔沒有即時價" in d["note"]
+    m = L.risk_inputs("我自己的手動交易", sys_rows, manual, held, price)
+    assert [t["realized_pnl"] for t in m["trades"]] == [900] and m["open"] == [] and m["note"] == ""
+    both = L.risk_inputs("兩者合併", sys_rows, manual, held, price)
+    assert [t["realized_pnl"] for t in both["trades"]] == [9415, 900] and len(both["open"]) == 2
 
 
 if __name__ == "__main__":

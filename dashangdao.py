@@ -6817,13 +6817,11 @@ if nav_section == "策略回測":
                             _s["roi_sum"] += _roi
 
                         for s in _stats.values():
-                            _report_rows.append({
-                                '類別': "隔日沖做多", '觸發方式': "自動", '筆數': s["count"],
-                                '勝率%': round(s["win"] / s["count"] * 100, 2), '平均報酬%': round(s["roi_sum"] / s["count"], 2),
-                                '損益': round(s["pnl_sum"], 0), '損益口徑': "已扣成本",
-                                '扣成本勝率%': round(s["win"] / s["count"] * 100, 2), '扣成本平均報酬%': round(s["roi_sum"] / s["count"], 2),
-                                '扣成本損益': round(s["pnl_sum"], 0),
-                            })
+                            _w, _a, _p = round(s["win"] / s["count"] * 100, 2), round(s["roi_sum"] / s["count"], 2), round(s["pnl_sum"], 0)
+                            _report_rows.append(_ls.report_row("隔日沖做多", "自動", {
+                                "筆數": s["count"], "扣成本涵蓋": f'{s["count"]}/{s["count"]}', "扣成本缺漏": "",
+                                "扣成本勝率%": _w, "扣成本平均報酬%": _a, "扣成本損益": _p,
+                                "勝率%": _w, "平均報酬%": _a, "損益": _p}, "已扣成本"))
                         st.dataframe(pd.DataFrame(_report_rows), width="stretch", hide_index=True)
                         # 【10/6】勝率改依族群計算（做多／做空分開，不混全體市場）
                         _sec_tbl = sector_winrate_table(_wr_rows)
@@ -6832,8 +6830,8 @@ if nav_section == "策略回測":
                             st.dataframe(_style_pnl_columns(pd.DataFrame(_sec_tbl), ['平均報酬%']), width="stretch", hide_index=True)
                             st.caption("各族群樣本多半很少（⚠️太少＝不足10筆）；較可靠的族群勝率請看『系統模擬倉績效 → 依族群看勝率』的近2年回測參考。")
                         _caption = (f"統計範圍：波段/當沖已平倉紀錄共 {len(_wr_rows)} 筆"
-                                  f"+ 隔日沖已出場紀錄共 {len(_of_rows)} 筆。舊波段與當沖的帳面損益未扣成本、新波段已扣，"
-                                  "跨類別請比『扣成本』欄（推估，未含最低手續費與實際借券費）。「自動」指"
+                                  f"+ 隔日沖已出場紀錄共 {len(_of_rows)} 筆。主欄是『扣成本』（推估，未含最低手續費與實際借券費）；『帳面』欄只供對帳，"
+                                  "其中舊波段與當沖未扣成本、新波段已扣。「自動」指"
                                   "trigger_source為scheduler或bt_rule的紀錄（波段自動選股/當沖自動執行/回測規則）"
                                   "，隔日沖目前全部都是排程自動進出場；"
                                   "「人工」涵蓋網頁版手動操作，以及R97之前沒有這個欄位的舊資料"
@@ -6920,39 +6918,22 @@ if nav_section == "策略回測":
                         # 真正「實現」損益的時間點，比進場日期更適合當X軸）
                         _bt_filtered.sort(key=lambda r: r.get("exit_date") or r.get("entry_date") or "")
 
-                        _cum_pnl = 0.0
-                        _equity_curve = []
-                        _wins = 0
-                        _gross_profit = 0.0
-                        _gross_loss = 0.0
-                        for r in _bt_filtered:
-                            _pnl = float(r.get("realized_pnl") or 0)
-                            _cum_pnl += _pnl
-                            _equity_curve.append({
-                                "date": r.get("exit_date") or r.get("entry_date"),
-                                "symbol": r.get("symbol"), "cum_pnl": _cum_pnl, "pnl": _pnl,
-                            })
-                            if _pnl > 0:
-                                _wins += 1
-                                _gross_profit += _pnl
-                            elif _pnl < 0:
-                                _gross_loss += abs(_pnl)
+                        _view = _ls.net_view(_bt_filtered)   # 勝率、淨損益、回撤取自同一批扣成本列
+                        _day_curve = _view["曲線"]
+                        _n = _view["涵蓋筆數"]
 
-                        _day_curve, _max_drawdown = _ls.daily_curve(_bt_filtered)   # 同日先加總，回撤不受同日排序影響
-                        _bt_sum = _ls.summarize(_bt_filtered)
-                        _n = len(_bt_filtered)
-                        _win_rate = _wins / _n * 100 if _n else 0
-                        _profit_factor = (_gross_profit / _gross_loss) if _gross_loss > 0 else float("inf")
-
-                        _bt_m1, _bt_m2, _bt_m3, _bt_m4 = st.columns(4)
-                        _bt_m1.metric("總損益", f"{_cum_pnl:+,.0f}")
-                        _bt_m2.metric("勝率", f"{_win_rate:.1f}%")
-                        _bt_m3.metric("獲利因子", f"{_profit_factor:.2f}" if _profit_factor != float("inf") else "∞")
-                        _bt_m4.metric("最大回撤", f"{-_max_drawdown:,.0f}")
-                        st.caption(f"損益口徑：{_ls.fee_label(_bt_filtered)}｜推估扣成本後：勝率 {_bt_sum['扣成本勝率%']}%、損益 {_bt_sum['扣成本損益']:+,.0f} 元"
-                                   if _bt_sum['扣成本損益'] is not None else "扣成本後損益無法計算（含未知類別或缺股數）")
-                        st.caption(f"共{_n}筆已平倉交易。獲利因子=總獲利÷總虧損，>1代表整體是賺的，"
-                                  "數字越大代表賺賠比越健康。最大回撤=權益曲線從波峰回落的最大金額。")
+                        if not _n:
+                            st.warning(f"篩選到的交易都算不出扣成本值：{_view['缺漏']}")
+                        else:
+                            _bt_m1, _bt_m2, _bt_m3, _bt_m4 = st.columns(4)
+                            _bt_m1.metric("淨損益(扣成本)", f"{_view['損益']:+,.0f}")
+                            _bt_m2.metric("淨勝率", f"{_view['勝率%']:.1f}%")
+                            _bt_m3.metric("獲利因子", f"{_view['獲利因子']:.2f}" if _view['獲利因子'] is not None else "∞")
+                            _bt_m4.metric("最大回撤", f"{-_view['最大回撤']:,.0f}")
+                        st.caption(f"涵蓋 {_n}/{_view['母體筆數']} 筆"
+                                   + (f"（未納入：{_view['缺漏']}）" if _view['缺漏'] else "")
+                                   + f"｜帳面損益（{_ls.fee_label(_bt_filtered)}，只供對帳）{_view['帳面損益']:+,.0f} 元")
+                        st.caption("獲利因子=總獲利÷總虧損，>1代表整體是賺的。最大回撤=扣成本權益曲線從波峰回落的最大金額。")
 
                         try:
                             import plotly.graph_objects as go
@@ -6969,11 +6950,13 @@ if nav_section == "策略回測":
                             st.caption(f"圖表繪製失敗：{_bt_chart_e}")
 
                         with st.expander("查看逐筆交易明細", expanded=False):
-                            _bt_detail_df = pd.DataFrame([
-                                {"出場日期": e["date"], "代號": e["symbol"], "單筆損益": round(e["pnl"], 0),
-                                 "累積損益": round(e["cum_pnl"], 0)}
-                                for e in _equity_curve
-                            ])
+                            _cum_pnl, _detail = 0.0, []
+                            for e in _view["列"]:
+                                _cum_pnl += e["realized_pnl"]
+                                _detail.append({"出場日期": e.get("exit_date") or e.get("entry_date"), "代號": e.get("symbol"),
+                                                "扣成本損益": round(e["realized_pnl"], 0), "累積": round(_cum_pnl, 0),
+                                                "帳面損益": e.get("book_pnl"), "扣費依據": e["fee_basis"]})
+                            _bt_detail_df = pd.DataFrame(_detail)
                             st.dataframe(_bt_detail_df, width="stretch", hide_index=True)
     _lzf_lz_b5bc8cda()
 
@@ -7645,15 +7628,14 @@ if nav_section == "策略回測":
             # 績效統計
             _stats = get_system_portfolio_stats()
             st.markdown("**📊 系統模擬倉績效（已實現）**")
-            _perf_df = pd.DataFrame([
-                {'類別': k, **{x: v[x] for x in ('筆數', '勝率%', '平均報酬%')}, '總損益': v['損益'], '損益口徑': v['口徑'],
-                 '扣成本勝率%': v['扣成本勝率%'], '扣成本損益': v['扣成本損益']} for k, v in _stats['buckets'].items()
-            ])
-            st.dataframe(_style_pnl_columns(_perf_df, ['平均報酬%', '總損益', '扣成本損益'] if len(_perf_df) else []),
+            _perf_df = pd.DataFrame([_ls.report_row(k, "全部", v, v['口徑']) for k, v in _stats['buckets'].items()])
+            if len(_perf_df):
+                _perf_df = _perf_df.drop(columns=['觸發方式'])
+            st.dataframe(_style_pnl_columns(_perf_df, ['扣成本平均報酬%', '扣成本損益', '帳面損益'] if len(_perf_df) else []),
                          width="stretch", hide_index=True)
             render_sector_winrate_panel(_stats.get('by_sector') or {}, get_sector_winrate_ref())
-            st.caption("※ 舊波段與當沖的損益＝(出場價−進場價)×張數×1000，**未扣手續費與證交稅**；新波段（回測規則）已扣 0.585%。"
-                       "『扣成本』欄把各類別換到同一口徑（舊波段做多 0.585%、做空 0.685%、當沖 0.435%，推估）。「平均報酬%」是各筆報酬率的平均，不是帳戶淨值；"
+            st.caption("※ 主欄『扣成本』；『帳面』欄只供對帳——舊波段與當沖帳面**未扣手續費與證交稅**，新波段帳面已扣 0.585%。"
+                       "扣成本欄把各類別換到同一口徑（舊波段做多 0.585%、做空 0.685%、當沖 0.435%，推估）。「平均報酬%」是各筆報酬率的平均，不是帳戶淨值；"
                        "排程紀錄裡的「模擬倉累計損益」才是 NT$ 金額加總。")
             if not _stats.get('closed_loaded', True):
                 st.warning("已平倉紀錄讀取失敗，以上績效不完整，請稍後重試。")
@@ -7686,10 +7668,11 @@ if nav_section == "策略回測":
                         '來源': _ls.source_label(r),
                         '進場日': r.get('entry_date'), '進場價': r.get('entry_price'),
                         '出場日': r.get('exit_date'), '出場價': r.get('exit_price'),
-                        '損益': r.get('realized_pnl'), '報酬%': r.get('realized_roi'),
+                        '扣成本損益': _ls.net_pnl(r), '扣成本報酬%': _ls.net_roi(r),
+                        '帳面損益': r.get('realized_pnl'), '帳面報酬%': r.get('realized_roi'),
                         '出場原因': _exit_reason_zh(r.get('exit_reason')),
                     } for r in sorted(_rows, key=lambda r: r.get('exit_date') or '', reverse=True)])
-                    st.dataframe(_style_pnl_columns(_detail_df, ['損益', '報酬%']),
+                    st.dataframe(_style_pnl_columns(_detail_df, ['扣成本損益', '扣成本報酬%', '帳面損益', '帳面報酬%']),
                                 width="stretch", hide_index=True)
             st.caption(f"目前持倉中：{_stats['holding_count']} 檔")
             if _stats['holding']:
@@ -7740,11 +7723,12 @@ if nav_section == "策略回測":
                             q1, q2, q3, q4 = st.columns(4)
                             q1.metric("已結算筆數", _stt['closed_count'])
                             q2.metric("持倉中", _stt['holding_count'])
-                            q3.metric("勝率%", _stt['win_rate'] if _stt['win_rate'] is not None else "—")
-                            q4.metric("累計損益", f"{_stt['total_pnl']:,.0f}"
-                                      if _stt['closed_count'] else "—")
+                            q3.metric("淨勝率%", _stt['win_rate'] if _stt['win_rate'] is not None else "—")
+                            q4.metric("累計淨損益", f"{_stt['total_pnl']:,.0f}" if _stt['total_pnl'] is not None else "—")
                             if _stt['avg_roi'] is not None:
-                                st.caption(f"平均報酬率 {_stt['avg_roi']:+.2f}%")
+                                st.caption(f"扣成本平均報酬 {_stt['avg_roi']:+.2f}%（涵蓋 {_stt['covered_count']}/{_stt['closed_count']} 筆"
+                                           + (f"，未納入：{_stt['missing_note']}" if _stt['missing_note'] else "")
+                                           + f"）｜帳面損益（對帳用）{_stt['book_pnl']:+,.0f} 元")
                             if _cl:
                                 st.markdown("**已結算紀錄**")
                                 _cl_df = pd.DataFrame([{
@@ -7752,10 +7736,11 @@ if nav_section == "策略回測":
                                     '來源': _ls.source_label(r),
                                     '進場日': r.get('entry_date'), '進場價': r.get('entry_price'),
                                     '出場日': r.get('exit_date'), '出場價': r.get('exit_price'),
-                                    '損益': r.get('realized_pnl'), '報酬%': r.get('realized_roi'),
+                                    '扣成本損益': _ls.net_pnl(r), '扣成本報酬%': _ls.net_roi(r),
+                                    '帳面損益': r.get('realized_pnl'), '帳面報酬%': r.get('realized_roi'),
                                     '出場原因': _exit_reason_zh(r.get('exit_reason')),
                                 } for r in _cl])
-                                st.dataframe(_style_pnl_columns(_cl_df, ['損益', '報酬%']),
+                                st.dataframe(_style_pnl_columns(_cl_df, ['扣成本損益', '扣成本報酬%', '帳面損益', '帳面報酬%']),
                                             width="stretch", hide_index=True)
                             if _hd:
                                 st.markdown("**持倉中**")
@@ -7887,20 +7872,13 @@ if nav_section == "策略回測":
                                       horizontal=True, key="risk_metrics_source")
             # 同一次重跑只查一次（原本這裡與下面各呼叫一次，每次各自整張表分頁讀取）
             _sys_stats_once = get_system_portfolio_stats()
-            _sys_closed = _ls.net_rows(_sys_stats_once.get('closed', []))   # 【R71】統一扣成本口徑，才能與已扣成本的手動交易合併
+            _sys_closed = _sys_stats_once.get('closed', [])
             _manual_closed = sb_get_manual_trade_log()
-
-            if _sample_source == "系統模擬倉":
-                _trades_for_metrics = _sys_closed
-            elif _sample_source == "我自己的手動交易":
-                _trades_for_metrics = _manual_closed
-            else:
-                _trades_for_metrics = _sys_closed + _manual_closed
 
             # 【R67新增】把「當下持倉的未實現損益」一起納入MDD計算，解除原本
             # 「只算已平倉、數字過度樂觀」的限制。用MIS即時報價一次批次抓所有持倉
             # 的現價（一支API call，成本很低），算出每檔的未實現報酬率。
-            _open_for_mdd = []
+            _price_now = {}
             try:
                 _open_raw = (_sys_stats_once.get('holding', [])
                              if _sample_source != "我自己的手動交易" else [])
@@ -7924,22 +7902,20 @@ if nav_section == "策略回測":
                         _pairs, shioaji_api_key=SHIOAJI_API_KEY,
                         shioaji_secret_key=SHIOAJI_SECRET_KEY,
                         circuit_breaker_enabled=_get_mis_circuit_breaker_setting()) if _pairs else ({}, {})
-                    for _h in _open_raw:
-                        _sym = str(_h.get('symbol', ''))
-                        _entry = float(_h.get('entry_price', 0) or 0)
-                        _q = _live_map.get(_sym) or {}
-                        _now = _q.get('price')
-                        if _entry > 0 and _now:
-                            _r = (float(_now) - _entry) / _entry * 100
-                            if _h.get('side') == 'short':
-                                _r = -_r      # 做空方向相反：跌才是賺
-                            _open_for_mdd.append({'realized_roi': _r})
+                    _price_now = {str(k): (v or {}).get('price') for k, v in _live_map.items()}
             except Exception:
-                _open_for_mdd = []      # 抓不到即時價就退回只算已平倉，不讓這段拖垮整個面板
+                _price_now = {}         # 抓不到即時價就退回只算已平倉，不讓這段拖垮整個面板
+
+            # 【R72】兩條輸入都走同一個淨值口徑（已平倉與持倉浮動損益都扣成本）
+            _risk_in = _ls.risk_inputs(_sample_source, _sys_closed, _manual_closed,
+                                       _sys_stats_once.get('holding', []), _price_now)
+            _trades_for_metrics, _open_for_mdd = _risk_in['trades'], _risk_in['open']
 
             _metrics = compute_risk_metrics(_trades_for_metrics, min_samples=10,
                                             open_positions=_open_for_mdd or None)
 
+            st.caption("口徑：扣成本（系統列為推估扣費或帳面已扣，手動紀錄寫入時已扣；持倉浮動損益扣估計來回成本）。"
+                       + (f"⚠️ {_risk_in['note']}" if _risk_in['note'] else ""))
             if not _metrics['ready']:
                 st.info(f"📊 樣本累積中：{_metrics['sample_count']}/{_metrics['min_samples']} 筆已結算交易。"
                        f"樣本太少時風報比/MDD容易被單一極端值扭曲，累積到{_metrics['min_samples']}筆才會顯示數字。")

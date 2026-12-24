@@ -4377,15 +4377,16 @@ def get_symbol_performance(symbol):
     import ledger_stats as _ls
     closed = _ls.performance_rows(rows)   # 【R71】影子單、假單不計入單檔績效
     holding = [r for r in rows if r.get('status') in ('holding', 'pending')]
-    wins = [r for r in closed if float(r.get('realized_pnl') or 0) > 0]
-    total_pnl = sum(float(r.get('realized_pnl') or 0) for r in closed)
+    v = _ls.net_view(closed)   # 【R72】主欄一律扣成本；帳面值只供對帳
     stats = {
         'closed_count': len(closed),
         'holding_count': len(holding),
-        'win_rate': round(100.0 * len(wins) / len(closed), 1) if closed else None,
-        'total_pnl': round(total_pnl, 0),
-        'avg_roi': round(sum(float(r.get('realized_roi') or 0) for r in closed) / len(closed), 2)
-                   if closed else None,
+        'covered_count': v['涵蓋筆數'],
+        'missing_note': v['缺漏'],
+        'win_rate': None if v['勝率%'] is None else round(v['勝率%'], 1),
+        'total_pnl': v['損益'],
+        'avg_roi': v['平均報酬%'],
+        'book_pnl': v['帳面損益'],
     }
     return closed, holding, stats
 

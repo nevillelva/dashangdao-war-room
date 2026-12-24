@@ -10416,9 +10416,12 @@ def stage_nightly_analysis_report(sb):
             "id,side,trade_type,exit_reason,realized_roi,realized_pnl,entry_price,exit_price,entry_date,exit_date")
                .eq("status", "closed").order("id"))   # 【2026-10-07】分頁，避免超過 1000 列默默少算
         import ledger_stats as _ls   # 【R71】與網頁同一套排除規則（假單、影子單）；只影響這份報告的顯示
-        df = pd.DataFrame(_ls.performance_rows(rows))
+        _net, _missing = _ls.net_split(_ls.performance_rows(rows))   # 【R72】勝率與平均報酬一律扣成本
+        df = pd.DataFrame(_net)
         if not df.empty:
-            _lines = ["**波段勝率總覽（依方向分類）**\n"]
+            _lines = ["**波段勝率總覽（依方向分類，扣成本）**\n"]
+            if _missing:
+                _lines.append(f"未納入：{_ls.missing_note(_missing)}\n")
             _lines.append("| 方向 | 樣本數 | 勝率 | 平均報酬 |")
             _lines.append("|---|---|---|---|")
             for side in ['long', 'short']:
@@ -10431,7 +10434,7 @@ def stage_nightly_analysis_report(sb):
                 _lines.append(f"| {_side_zh} | {len(sub)} | {win_rate:.1f}% | {avg_roi:+.2f}% |")
             _sub_bt = df[df['trade_type'] == 'swing_bt']
             if len(_sub_bt) > 0:
-                _lines.append(f"| 🐉 回測規則做多(已扣成本) | {len(_sub_bt)} | "
+                _lines.append(f"| 🐉 回測規則做多(帳面已扣) | {len(_sub_bt)} | "
                               f"{(_sub_bt['realized_roi'] > 0).mean() * 100:.1f}% | {_sub_bt['realized_roi'].mean():+.2f}% |")
 
             _lines.append("\n**依出場原因分類（做多波段）**\n")
