@@ -186,6 +186,32 @@ class BtCacheStoreTest(unittest.TestCase):
             with self.assertRaises(bcs.StoreError):
                 mk(bad).ensure_bucket()
 
+    def test_get_treats_real_storage_missing_object_as_none(self):
+        # Supabase Storage 對不存在的物件預設回 HTTP 400、本文 statusCode 404（storage error-handler 的舊版相容行為）
+        class R:
+            def __init__(self, code, body):
+                self.status_code, self._b, self.content = code, body, b"x"
+
+            def json(self):
+                if self._b is None:
+                    raise ValueError
+                return self._b
+
+        def get(resp):
+            class S:
+                def get(_s, *a, **k):
+                    return resp
+            return bcs.SupabaseStorage("https://x.supabase.co", "k", "b", session=S()).get("a/b")
+
+        self.assertIsNone(get(R(404, {})))
+        self.assertIsNone(get(R(400, {"statusCode": "404", "error": "not_found", "message": "Object not found"})))
+        self.assertIsNone(get(R(400, {"code": "NoSuchKey", "message": "m"})))
+        self.assertEqual(get(R(200, None)), b"x")
+        for bad in (R(400, {"statusCode": "400", "error": "Bad Request"}), R(400, None), R(403, {}), R(500, {}),
+                    R(400, {"statusCode": "404", "error": "Bucket not found", "message": "Bucket not found"})):
+            with self.assertRaises(bcs.StoreError):
+                get(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

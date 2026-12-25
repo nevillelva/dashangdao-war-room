@@ -53,6 +53,8 @@ ARCHIVE_TABLES = (
     "factor_snapshot", "intraday_5min_bars", "intraday_gate_results", "route2_watchlist",
     "broker_style_daily", "news_items", "mops_events", "premarket_brief", "premarket_outcome",
 )
+# 【2026-12-25】三帳前瞻與每日檢討要累積完整樣本，不受保留期限清理（一天一列，量很小）
+KEEP_FOREVER = {"ui_selftest_reports": ("summary", "paper_daily:%")}
 MIN_KEEP_DAYS = 7          # 防呆：任何表都不允許保留少於 7 天
 MAX_DAYS_PER_TABLE = 40    # 每次最多清掉某表 40 天的積壓（首次上線會分幾天清完）
 WARN_BYTES = 400 * 1024 * 1024
@@ -93,9 +95,13 @@ def prune_table(sb, table, col, days, today=None, dry_run=False, max_days=MAX_DA
     cutoff = cutoff_for(days, today)
     need_archive = table in ARCHIVE_TABLES
     out = {"table": table, "cutoff": cutoff, "days_cleaned": 0, "archived_rows": 0, "error": None, "dry_run": dry_run}
+    keep = KEEP_FOREVER.get(table)
+
+    def spare(q):
+        return q.not_.like(*keep) if keep else q
     try:
         for _ in range(max_days):
-            r = sb.table(table).select(col).order(col).limit(1).execute().data or []
+            r = spare(sb.table(table).select(col)).order(col).limit(1).execute().data or []
             if not r:
                 break
             oldest = str(r[0][col])[:10]
@@ -118,7 +124,7 @@ def prune_table(sb, table, col, days, today=None, dry_run=False, max_days=MAX_DA
                         out["error"] = f"刪除前列數 {now_n} 與已匯出 {res.get('rows')} 不符，不刪除"
                         break
                     out["archived_rows"] += int(res["rows"])
-                sb.table(table).delete().lt(col, bound).execute()
+                spare(sb.table(table).delete().lt(col, bound)).execute()
             out["days_cleaned"] += 1
             if dry_run:
                 break   # dry-run 只回報「還有積壓」，不逐日模擬
