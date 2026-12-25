@@ -55,7 +55,7 @@ def screen(at):
 
 def hits(at):
     t = screen(at)
-    return sorted(s for s in env.SENTINELS if s in t)
+    return env.found(t)
 
 
 def local_state():
@@ -97,7 +97,7 @@ def logout(at):
     next(b for b in at.button if "登出" in b.label).click(); at.run()
     left = dict(at.session_state.filtered_state)
     check("登出後沒有登入身分", not left.get("authenticated") and not left.get("user_role"), list(left))
-    private = {k: v for k, v in left.items() if any(x in repr(v) for x in env.SENTINELS)}
+    private = {k: v for k, v in left.items() if env.found(repr(v))}
     check("登出後沒有管理者雲端資料殘留", not private, private)
     at2 = AppTest.from_file(os.path.join(APP, "dashangdao.py"), default_timeout=600)
     at2.secrets["radar_secrets"] = {"commander_pin": env.ADMIN_PIN, "viewer_pin": env.VIEWER_PIN}

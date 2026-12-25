@@ -1811,7 +1811,45 @@ def compute_signal_for(symbol):
             "ma5": round(ma5, 2), "ma10": round(ma10, 2), "ma20": round(ma20, 2), "ma60": round(ma60, 2)}
 
 
-def _derive_institutional_features(inst_df):
+INST_READY_HOUR = 17          # 台北 17:00 後才預期拿得到當天的三大法人資料
+_INST_PUBLISHED_CACHE = {}
+
+
+def _expected_inst_days(now=None, n=10, trading=None):
+    """此刻「應該已有法人資料」的最近 n 個交易日（iso，新到舊）。"""
+    now = now or datetime.now(TAIPEI_TZ)
+    trading = trading or is_trading_day
+    d = now if now.hour >= INST_READY_HOUR else now - timedelta(days=1)
+    out = []
+    for _ in range(60):
+        if len(out) >= n:
+            break
+        if trading(d):
+            out.append(d.strftime("%Y-%m-%d"))
+        d -= timedelta(days=1)
+    return out
+
+
+def _inst_published_days(sb, symbol, days):
+    """用各市場的指標股判斷那幾天法人資料「整個市場有沒有進來」。查不到回 None（不據此阻擋視窗缺口）。"""
+    if sb is None or not days:
+        return None
+    ref = "8069" if symbol in OTC_SCAN_CODES else "2330"
+    key = (ref, tuple(days))
+    if key not in _INST_PUBLISHED_CACHE:
+        try:
+            rows = (sb.table("inst_holding").select("date").eq("symbol", ref)
+                    .gte("date", days[-1]).execute().data) or []
+        except Exception as e:
+            print(f"[inst_published] 查詢失敗：{type(e).__name__}")
+            return None
+        if not rows:
+            return None
+        _INST_PUBLISHED_CACHE[key] = {str(r.get("date"))[:10] for r in rows}
+    return _INST_PUBLISHED_CACHE[key]
+
+
+def _derive_institutional_features(inst_df, expected_days=None, published_days=None):
     """
     【R97新增】從fetch_institutional_history()回傳的DataFrame（欄位：
     f_buy/t_buy/d_buy/margin_diff，依日期排序不保證）derive出
@@ -1821,29 +1859,56 @@ def _derive_institutional_features(inst_df):
     走本機SQLite快取的路徑算出來的，這裡改成直接對fetch_institutional_
     history的原始欄位做同一件事，數值意義相同，只是資料來源不同）。
 
-    inst_df為None或空時，全部回傳None——determine_signal對None的處理是
-    「這個因子沒有資料，不觸發」，不會報錯。
+    【R74】資料不足一律回 None 並標 inst_missing=True，呼叫端必須阻擋受影響訊號：
+      ・只有融資、沒有法人值的列不算法人資料（原本會算出 NaN 或 0）；
+      ・最新法人日期早於 expected_days[0]（舊資料不可當今天）；
+      ・近 5 個交易日中有「整個市場沒公布」的日子（published_days 判斷）。
     """
     empty = {"f_single": None, "t_single": None, "f_5d": None, "f_10d": None,
-             "foreign_buy_streak3": None}
-    if inst_df is None or inst_df.empty:
+             "foreign_buy_streak3": None, "inst_missing": True, "inst_date": None}
+    if inst_df is None or inst_df.empty or "f_buy" not in inst_df:
         return empty
-    df = inst_df.copy()
+    df = inst_df[inst_df["f_buy"].notna()].copy()
     df.index = pd.to_datetime(df.index, errors="coerce")
     df = df[df.index.notna()].sort_index(ascending=False)   # 新到舊
     if df.empty:
         return empty
+    have = [d.strftime("%Y-%m-%d") for d in df.index]
+    if expected_days:
+        window = expected_days[:5]
+        gap = published_days is not None and any(d not in published_days and d not in have for d in window)
+        if have[0] < expected_days[0] or gap:
+            return dict(empty, inst_date=have[0])
     latest = df.iloc[0]
-    f_single = float(latest.get("f_buy", 0.0) or 0.0)
-    t_single = float(latest.get("t_buy", 0.0) or 0.0)
+    f_single = float(latest["f_buy"])
+    t_single = float(latest["t_buy"]) if "t_buy" in df and pd.notna(latest["t_buy"]) else None
     df_5d, df_10d = df.head(5), df.head(10)
-    f_5d = float(df_5d["f_buy"].sum()) if "f_buy" in df_5d else None
-    f_10d = float(df_10d["f_buy"].sum()) if "f_buy" in df_10d else None
+    f_5d = float(df_5d["f_buy"].sum())
+    f_10d = float(df_10d["f_buy"].sum())
     df_3d = df.head(3)
-    foreign_buy_streak3 = (bool((df_3d["f_buy"] > 0).all())
-                            if "f_buy" in df_3d and len(df_3d) >= 3 else None)
+    foreign_buy_streak3 = bool((df_3d["f_buy"] > 0).all()) if len(df_3d) >= 3 else None
     return {"f_single": f_single, "t_single": t_single, "f_5d": f_5d, "f_10d": f_10d,
-            "foreign_buy_streak3": foreign_buy_streak3}
+            "foreign_buy_streak3": foreign_buy_streak3, "inst_missing": False, "inst_date": have[0]}
+
+
+def _split_inst_blocked(sigs):
+    """回傳 (可用, 因法人資料不足被阻擋)。"""
+    return ([s for s in sigs if not s.get("inst_missing")], [s for s in sigs if s.get("inst_missing")])
+
+
+def _factor_row(run_date, sig):
+    """factor_snapshot 一列。法人資料不足時，依賴它的因子與總分記 None（不是 0）。"""
+    fd = sig.get("factor_detail") or {}
+    row = {"trade_date": run_date, "symbol": sig["symbol"]}
+    for k in ("ma_position", "foreign_buy", "volume_ratio", "open_high_close_low", "buffer_pct", "landmine",
+              "ma_compression_breakout", "institutional_resonance", "institutional_persistence", "revenue_momentum"):
+        row["f_" + k] = fd.get(k, 0)
+    row["total_score_default_weight"] = sig["score"]
+    if sig.get("inst_missing"):
+        for k in ("f_foreign_buy", "f_landmine", "f_institutional_resonance", "f_institutional_persistence",
+                  "total_score_default_weight"):
+            row[k] = None
+    return row
 
 
 def _derive_revenue_features(rev_df):
@@ -2060,11 +2125,12 @@ def compute_full_signal_for(symbol, fm_token="", sb=None):
     # 真實發生的事實，才是可靠的訊號，比事先猜測剩多少額度準確，也比
     # 靠「連續N檔空結果」這種間接跡象更快、更直接。】
     _finmind_rate_limited = False
-    inst_feat = {"f_single": None, "t_single": None, "f_5d": None, "f_10d": None,
-                 "foreign_buy_streak3": None}
+    inst_feat = _derive_institutional_features(None)
     try:
         inst_df = fetch_institutional_history(symbol, years=0.2, token=fm_token, sb=sb)
-        inst_feat = _derive_institutional_features(inst_df)
+        _inst_days = _expected_inst_days()
+        inst_feat = _derive_institutional_features(inst_df, expected_days=_inst_days,
+                                                   published_days=_inst_published_days(sb, symbol, _inst_days[:5]))
     except FinMindAPIError as e:
         if e.reason == "rate_limited":
             _finmind_rate_limited = True
@@ -2316,8 +2382,8 @@ def compute_full_signal_for(symbol, fm_token="", sb=None):
             # 【R98續109更新】is_yesterday_strong/div_yield已補齊真實
             # 計算（見上方），不再是安全預設值——查8(昨日強勢動能延續)/
             # 查11(殖利率)現在能在排程端正確判斷了。
-            "t_buy": inst_feat["t_single"] if inst_feat["t_single"] is not None else 0.0,
-            "f_buy": inst_feat["f_single"] if inst_feat["f_single"] is not None else 0.0,
+            "t_buy": inst_feat["t_single"], "f_buy": inst_feat["f_single"],
+            "inst_missing": inst_feat["inst_missing"], "inst_date": inst_feat["inst_date"],
             "rev_yoy": rev_feat["rev_yoy"], "landmine": landmine,
             # 【2026-10-17】查指令名實相符所需特徵（與回測同一個函式）
             "rev_mom": rev_feat["rev_mom"], "rev_cycle_up": _wc.rev_cycle_up(_rev_yoys),
@@ -2579,9 +2645,21 @@ def get_scan_pool(sb, listed_codes=None):
                 raw_total += len(o)
             if tse_pool is not None and (otc_pool is not None or not otc):
                 break
-        if tse_pool is None:                          # 近 6 天沒有一天上市資料齊全：退回最新一天（舊行為），避免空池
+        if tse_pool is None:
+            # 【R74】近 6 天上市資料都不齊（人工上傳中斷）：往回找指標股 2330 有資料的日子取上市名單，
+            # 否則掃描池會默默縮掉上市甚至整個變空；缺法人資料的訊號另由 inst_missing 阻擋。
+            ref = (sb.table("inst_holding").select("date").eq("symbol", "2330").order("date", desc=True)
+                   .limit(3).execute().data) or []
+            for r in ref:
+                syms = _symbols_on_date(sb, r["date"])
+                t = {x for x in syms if x in listed_codes and x not in otc}
+                if len(t) >= MIN_TSE_ROWS:
+                    tse_pool = t
+                    raw_total += len(syms - otc)
+                    break
+        if tse_pool is None:                          # 仍找不到：最新一天（舊行為）＋上櫃名單，避免空池
             syms = _symbols_on_date(sb, dates[0])
-            return sorted(x for x in syms if x in listed_codes), len(syms)
+            return sorted({x for x in syms if x in listed_codes} | (otc_pool or set())), len(syms)
         return sorted(tse_pool | (otc_pool or set())), raw_total
     except Exception:
         return [], 0
@@ -8147,18 +8225,90 @@ def _premarket_dry_report(sb, run_id, out):
         print(f"[{run_id}] 寫入 dry-run 報告失敗：{type(e).__name__}")
 
 
-def run_close_backfill(sb, tag=""):
-    """【2026-10-14】收盤價回補（見 close_backfill.py）。證交所 OpenAPI 只有最新交易日，22:00 選股同步時常常還沒更新，
-    所以在多個時點（早盤、選股前）補寫「最新資料日」缺的收盤價。任何失敗只記一行，不影響主流程。"""
+def _twse_openapi_get(url):
+    """證交所 OpenAPI GET → list。非 200 丟例外，不重試。"""
+    import requests as _rq
+    import twse_openapi as _to
+    r = _rq.get(url, headers={"Accept": "application/json"}, timeout=45)
+    r.raise_for_status()
+    return _to.loads_lenient(r.text)
+
+
+def _listed_population(date_iso, day_rows):
+    """當日上市母體：日成交資料是該日就用它（含明確無成交者），否則公司基本資料＋終止上市清單；都取不到回 None。"""
+    import close_backfill as _cb
+    pop = _cb.population_from_day_rows(day_rows, date_iso)
+    if pop:
+        return pop
+    try:
+        return _cb.population_from_company(_twse_openapi_get(_cb.COMPANY_URL), _twse_openapi_get(_cb.DELIST_URL), date_iso)
+    except Exception as e:  # noqa: BLE001
+        print(f"[上市母體] 取得失敗：{type(e).__name__}")
+        return None
+
+
+def _log_snapshot_price_sync(sb, run_date, n_snap, state):
+    """【R74】22:00 選股同步的紀錄：完整率與 close_backfill.coverage 同一口徑（分母＝當日上市母體），
+    不用本次來源回應的代號聯集。母體取不到＝unknown，不算成功。state＝LAST_SNAPSHOT_PRICE（只用來標示來源狀態）。"""
+    src = (state or {}).get("status", "none")
     try:
         import close_backfill as _cb
-        import requests as _rq
+        try:
+            day_rows = _twse_openapi_get("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL")
+        except Exception:  # noqa: BLE001
+            day_rows = None
+        cov = _cb.coverage(sb, run_date, population=_listed_population(run_date, day_rows))
+    except Exception as e:  # noqa: BLE001
+        print(f"[快照完整率] 無法判斷：{type(e).__name__}")
+        cov = {"ok": None, "total": None, "priced": 0}
+    if cov["ok"] is None:
+        status, gate, body = "unknown", "warning", f"有值 {cov['priced']} 檔、上市母體取不到"
+    else:
+        status = "ok" if cov["ok"] else ("partial" if cov["priced"] else "pending")
+        gate = "normal" if cov["ok"] else "pending"
+        body = f"{cov['priced']}/{cov['total']} 檔"
+    _log_stage_run(sb, "snapshot_price_sync", run_date, cov["priced"], n_snap, gate,
+                   f"{run_date} 價量狀態={status} {body}（本次來源={src}）")
+
+
+def _check_snapshot_price(sb, res, tag="", alert=False, day_rows=None):
+    """【R71】確認「前一個交易日」的收盤價真的到齊，留 system_run_log；alert=True（當天最後一次重試）仍缺才推播。
+    【R73】分母用當日上市母體；取不到母體記「未知」（warning），不算成功。只讀快照、只寫執行紀錄；失敗不影響主流程。"""
+    try:
+        import close_backfill as _cb
+        now = datetime.now(TAIPEI_TZ)
+        prev = _prev_trading_day(now.date())
+        if not prev:
+            return None
+        d = prev.strftime("%Y-%m-%d")
+        cov = _cb.coverage(sb, d, population=_listed_population(d, day_rows))
+        if cov["total"] is None:
+            body = f"{d} 收盤價有值 {cov['priced']} 檔，上市母體取不到、覆蓋率未知"
+        else:
+            body = f"{d} 收盤價 {cov['priced']}/{cov['total']} 檔（上市母體扣除無成交 {cov['no_trade']} 檔）"
+        absent = f"，缺列 {res['rows_absent']} 檔" if res.get("rows_absent") else ""
+        note = f"{body}；回補{tag}={res.get('status')}{absent}（來源日期 {res.get('date', '-')}）"
+        _log_stage_run(sb, "close_backfill", now.strftime("%Y-%m-%d"), cov["priced"], res.get("written") or 0,
+                       "normal" if cov["ok"] else "warning", note)
+        if alert and not cov["ok"]:
+            head = "無法確認前一交易日收盤價是否到齊" if cov["ok"] is None else "前一交易日收盤價未到齊"
+            notify_telegram(f"⚠️ {head}：{note}。需要前一日收盤價的項目今天可能改用更早的資料，請留意。")
+        return cov
+    except Exception as e:  # noqa: BLE001
+        print(f"[收盤價到齊檢查{tag}] 失敗（不影響主流程）：{type(e).__name__}")
+        return None
+
+
+def run_close_backfill(sb, tag="", alert=False):
+    """【2026-10-14】收盤價回補（見 close_backfill.py）。證交所 OpenAPI 只有最新交易日，22:00 選股同步時常常還沒更新，
+    所以在多個時點（早盤、選股前）補寫「最新資料日」缺的收盤價。任何失敗只記一行，不影響主流程。"""
+    got = {}
+    try:
+        import close_backfill as _cb
 
         def _fetch():
-            r = _rq.get("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL", headers={"Accept": "application/json"}, timeout=45)
-            r.raise_for_status()
-            import twse_openapi as _to
-            return _to.loads_lenient(r.text)
+            got["rows"] = _twse_openapi_get("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL")
+            return got["rows"]
 
         def _td(iso):
             return is_trading_day(datetime.strptime(iso, "%Y-%m-%d").replace(tzinfo=TAIPEI_TZ))
@@ -8166,10 +8316,11 @@ def run_close_backfill(sb, tag=""):
         res = _cb.backfill_latest(sb, _fetch, datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d"), _td)
         print(f"[收盤價回補{tag}] {res.get('status')} 日期={res.get('date', '-')} 寫入={res.get('written', 0)}"
               + (f" 原因={res.get('reason')}" if res.get("reason") else ""))
-        return res
     except Exception as e:  # noqa: BLE001
         print(f"[收盤價回補{tag}] 失敗（不影響主流程）：{type(e).__name__}")
-        return {"status": "error"}
+        res = {"status": "error"}
+    _check_snapshot_price(sb, res, tag, alert, got.get("rows"))
+    return res
 
 
 def stage_premarket_brief(sb):
@@ -8206,6 +8357,8 @@ def stage_premarket_supplement(sb):
     run_date = datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d")
     dry = os.environ.get("PREMARKET_DRY", "").strip() in ("1", "true", "yes")
     _PM_SB[0] = sb
+    if not dry:
+        run_close_backfill(sb, "-早盤補充", alert=True)   # 【R71】05:30 來源可能還沒更新（例：2026-12-17、10/29），開盤前再補一次；仍缺就推播
     out = _pms.run_supplement(sb, _premarket_deps(), dry=dry)
     print(f"[早盤補充] status={out.get('status')} 新增事件={out.get('n_new_events')} 個股={out.get('n_picks')} 新新聞={out.get('n_fresh_news')}")
     if dry:
@@ -8537,7 +8690,9 @@ def stage_signal(sb):
     run_close_backfill(sb, "-選股前")      # 【2026-10-14】先補前幾天缺的收盤價（OpenAPI 只有最新交易日）
     try:
         if is_trading_day(datetime.strptime(run_date, "%Y-%m-%d").replace(tzinfo=TAIPEI_TZ)):
-            sync_twse_market_snapshot(sb, trade_date=run_date)
+            _n_snap = sync_twse_market_snapshot(sb, trade_date=run_date)
+            # 【R71】價量沒到齊不算成功：留 pending，隔日 05:30／08:00 由 close_backfill 補
+            _log_snapshot_price_sync(sb, run_date, _n_snap or 0, dict(_wc.LAST_SNAPSHOT_PRICE))
         else:      # 【2026-10-14】休市日（如 10/9 國慶補假）同步會把前一天的 PE／融資／營收標成休市日，造成假的一日
             print(f"[stage_signal] {run_date} 休市，不同步全市場快照")
     except Exception as e:
@@ -8603,21 +8758,10 @@ def stage_signal(sb):
         # 【R97續20新增】每一檔的因子明細都留一份，供多因子權重可視化
         # (深版)+回測工作台使用——這是compute_full_signal_for既有運算的
         # 副產品，不多花任何額外網路成本，只是多存一筆到factor_snapshot。
-        _fd = sig.get("factor_detail") or {}
-        _factor_snapshot_rows.append({
-            "trade_date": run_date, "symbol": sym,
-            "f_ma_position": _fd.get("ma_position", 0),
-            "f_foreign_buy": _fd.get("foreign_buy", 0),
-            "f_volume_ratio": _fd.get("volume_ratio", 0),
-            "f_open_high_close_low": _fd.get("open_high_close_low", 0),
-            "f_buffer_pct": _fd.get("buffer_pct", 0),
-            "f_landmine": _fd.get("landmine", 0),
-            "f_ma_compression_breakout": _fd.get("ma_compression_breakout", 0),
-            "f_institutional_resonance": _fd.get("institutional_resonance", 0),
-            "f_institutional_persistence": _fd.get("institutional_persistence", 0),
-            "f_revenue_momentum": _fd.get("revenue_momentum", 0),
-            "total_score_default_weight": sig["score"],
-        })
+        _factor_snapshot_rows.append(_factor_row(run_date, sig))
+        # 【R74】法人資料不足：分數缺了籌碼因子，不進路線2/做多/做空/舊評分候選。
+        if sig.get("inst_missing"):
+            continue
         # 【R97續11新增，路線2「波段」側資料來源】不管有沒有過±6門檻、
         # 不管有沒有已持有排除，全市場每一檔的分數都留一份——這是既有
         # 運算的副產品，不多花任何額外運算成本，只是多存一筆。
@@ -8633,6 +8777,13 @@ def stage_signal(sb):
         if sym not in held_long and max(sig["score"], sig.get("score_nochase", sig["score"])) >= 6:
             _v2_cands.append({"symbol": sym, "score": sig["score"], "score_nochase": sig.get("score_nochase", sig["score"]),
                               "price": sig.get("price"), "reasons": sig.get("reasons") or []})
+    _inst_blocked = _split_inst_blocked([g for _, g, e in _scored if e is None and g])[1]
+    if _inst_blocked:
+        _inst_latest = max((g.get("inst_date") or "" for g in _inst_blocked), default="") or "無"
+        _inst_msg = (f"⚠️ {run_date} 法人資料不足：{len(_inst_blocked)}/{len(pool)} 檔未列入今日訊號"
+                     f"（這些檔案最新法人資料日 {_inst_latest}）。補齊 inst_holding 前，籌碼相關選股不會產生。")
+        print(f"[stage_signal] {_inst_msg}")
+        notify_telegram(_inst_msg)
     longs.sort(key=lambda x: x["score"], reverse=True)
     shorts.sort(key=lambda x: x["score"])
     # 【2026-10-07】舊評分做空加「弱勢族群」過濾（盤勢與硬性停損在 stage_tail_entry）：
@@ -10384,11 +10535,16 @@ def stage_nightly_analysis_report(sb):
     _sections = []
 
     try:
-        rows = _wc.sb_fetch_all(lambda: sb.table("system_portfolio").select("side,trade_type,exit_reason,realized_roi")
+        rows = _wc.sb_fetch_all(lambda: sb.table("system_portfolio").select(
+            "id,side,trade_type,exit_reason,realized_roi,realized_pnl,entry_price,exit_price,entry_date,exit_date")
                .eq("status", "closed").order("id"))   # 【2026-10-07】分頁，避免超過 1000 列默默少算
-        df = pd.DataFrame(rows)
+        import ledger_stats as _ls   # 【R71】與網頁同一套排除規則（假單、影子單）；只影響這份報告的顯示
+        _net, _missing = _ls.net_split(_ls.performance_rows(rows))   # 【R72】勝率與平均報酬一律扣成本
+        df = pd.DataFrame(_net)
         if not df.empty:
-            _lines = ["**波段勝率總覽（依方向分類）**\n"]
+            _lines = ["**波段勝率總覽（依方向分類，扣成本）**\n"]
+            if _missing:
+                _lines.append(f"未納入：{_ls.missing_note(_missing)}\n")
             _lines.append("| 方向 | 樣本數 | 勝率 | 平均報酬 |")
             _lines.append("|---|---|---|---|")
             for side in ['long', 'short']:
@@ -10401,7 +10557,7 @@ def stage_nightly_analysis_report(sb):
                 _lines.append(f"| {_side_zh} | {len(sub)} | {win_rate:.1f}% | {avg_roi:+.2f}% |")
             _sub_bt = df[df['trade_type'] == 'swing_bt']
             if len(_sub_bt) > 0:
-                _lines.append(f"| 🐉 回測規則做多(已扣成本) | {len(_sub_bt)} | "
+                _lines.append(f"| 🐉 回測規則做多(帳面已扣) | {len(_sub_bt)} | "
                               f"{(_sub_bt['realized_roi'] > 0).mean() * 100:.1f}% | {_sub_bt['realized_roi'].mean():+.2f}% |")
 
             _lines.append("\n**依出場原因分類（做多波段）**\n")
@@ -12476,6 +12632,91 @@ def stage_broker_style(sb):
                    f"分點型態彙總寫入{n}列")
 
 
+def stage_tpex_close_sync(sb):
+    """【R72】上櫃每日收盤（tpex_close.py）→ official_open_data dataset=close_otc。只手動觸發；
+    預設乾跑（只抓取與驗證）；環境變數 TPEX_CLOSE_DRY=0 才寫入。非 200 即停、不重試。公開日誌只印數量。"""
+    import requests as _rq
+    import tpex_close as _tc
+    today = datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d")
+    dry = os.environ.get("TPEX_CLOSE_DRY", "").strip() != "0"
+
+    def _fetch():
+        r = _rq.get(_tc.URL, headers={"Accept": "application/json", "User-Agent": "warroom-research/1.0"},
+                    timeout=45, allow_redirects=False)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        return r.json()
+
+    try:
+        res = _tc.sync(sb, _fetch, today,
+                       lambda iso: is_trading_day(datetime.strptime(iso, "%Y-%m-%d").replace(tzinfo=TAIPEI_TZ)), dry=dry)
+    except Exception as e:  # noqa: BLE001
+        res = {"status": "error", "reason": type(e).__name__}
+    note = " ".join(f"{k}={v}" for k, v in res.items())
+    print(f"[上櫃收盤] {note}")
+    ok = res["status"] in ("filled", "already_ok", "dry")
+    _log_stage_run(sb, "tpex_close_sync", today, res.get("n", 0), res.get("written", 0),
+                   "normal" if ok else "warning", note[:300])
+    return res
+
+
+def _finmind_stage_get(dataset):
+    """手動 FinMind 抓取階段共用：一次只用一組憑證（SNAP_HIST_TOKEN_INDEX，預設第 2 組，避開日常排程用的第 1 組），
+    不輪替、不跟隨轉址。沒有憑證回 None。"""
+    import requests as _rq
+    tokens = [t.strip() for t in os.environ.get("FINMIND_TOKEN", "").split(",") if t.strip()]
+    if not tokens:
+        return None
+    idx = int(os.environ.get("SNAP_HIST_TOKEN_INDEX") or 2)
+    token = tokens[min(max(idx, 1), len(tokens)) - 1]
+
+    def _get(sym, start, end):
+        r = _rq.get("https://api.finmindtrade.com/api/v4/data",
+                    params={"dataset": dataset, "data_id": sym, "start_date": start, "end_date": end},
+                    headers={"Authorization": f"Bearer {token}"}, timeout=45, allow_redirects=False)
+        if r.status_code != 200:
+            return r.status_code, None
+        js = r.json()
+        if js.get("status") != 200:
+            return int(js.get("status") or 400), None
+        return 200, js.get("data")
+
+    return _get
+
+
+def _run_finmind_stage(sb, stage, label, dataset, module):
+    today = datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d")
+    dry = os.environ.get("SNAP_HIST_DRY", "").strip() != "0"
+    _get = _finmind_stage_get(dataset)
+    if _get is None:
+        print(f"[{label}] 沒有 FinMind 憑證")
+        return {"status": "no_token"}
+    try:
+        res = module.run(sb, _get, dry=dry)
+    except Exception as e:  # noqa: BLE001
+        res = {"status": "error", "reason": type(e).__name__}
+    note = " ".join(f"{k}={v}" for k, v in res.items())
+    print(f"[{label}] {note}")
+    ok = res["status"] in ("complete", "partial", "dry")
+    _log_stage_run(sb, stage, today, res.get("targets", 0), res.get("written", 0),
+                   "normal" if ok else "warning", note[:300])
+    return res
+
+
+def stage_snapshot_hist_fetch(sb):
+    """【R74】歷史日收盤 → 私有暫存（snapshot_hist.py），不寫正式表。只手動觸發；預設乾跑（SNAP_HIST_DRY=0 才寫暫存）。
+    公開日誌只印數量。"""
+    import snapshot_hist as _sh
+    return _run_finmind_stage(sb, "snapshot_hist_fetch", "歷史收盤", "TaiwanStockPrice", _sh)
+
+
+def stage_inst_hist_fetch(sb):
+    """【R75】三大法人缺漏 → 私有暫存（inst_hist.py），不寫正式表。只手動觸發；預設乾跑（同 SNAP_HIST_DRY）。
+    公開日誌只印數量。"""
+    import inst_hist as _ih
+    return _run_finmind_stage(sb, "inst_hist_fetch", "法人缺漏", _ih.DATASET, _ih)
+
+
 def stage_tpex_broker_sync(sb):
     """【2026-10-12】櫃買 OpenAPI 熱門股證券商進出排行（分點補充，總公司層級）。每日 1 次，驗證後寫 tpex_broker_top。"""
     import tpex_broker_top as TB
@@ -14064,6 +14305,27 @@ def stage_key_usage_monitor(sb):
         print(f"[金鑰異常監控] 寫入system_run_log失敗（不影響監控本身，只是查不到執行紀錄）：{e}")
 
 
+def _fin_health_batch_size():
+    """財報體質每批檔數：FINANCIAL_HEALTH_BATCH_SIZE（手動觸發輸入）；空白或不合法＝預設 20，上限 100（每檔 3 次 FinMind）。"""
+    try:
+        n = int(os.environ.get("FINANCIAL_HEALTH_BATCH_SIZE") or 20)
+    except ValueError:
+        return 20
+    return min(n, 100) if n > 0 else 20
+
+
+def _fin_health_lag(sb, FP, targets):
+    """本批寫入後的落後檔數（只有數量）。範圍外＝表內有、但不在本排程目標，本排程不會更新。"""
+    try:
+        rows = sb.table("financial_health_snapshot").select("symbol, quarter_date").execute().data or []
+    except Exception as e:
+        return f"落後檔數未知（讀取失敗：{type(e).__name__}）"
+    today, scope = datetime.now(TAIPEI_TZ).date(), set(targets)
+    stale = [r["symbol"] for r in rows if FP.status(r.get("quarter_date"), r["symbol"], today)["code"] == "stale"]
+    inside = sum(1 for s in stale if s in scope)
+    return f"範圍內落後{inside}檔、尚無紀錄{len(scope - {r['symbol'] for r in rows})}檔、範圍外落後{len(stale) - inside}檔"
+
+
 def stage_financial_health_scan(sb):
     """
     【R98新增，總指揮官方案二P1：財報體質排程化】
@@ -14095,21 +14357,23 @@ def stage_financial_health_scan(sb):
         print("[財報體質排程] 目標範圍是空的，跳過本次掃描。")
         return
 
+    # 【R73】原本「這個日曆季查過就跳過」：11/14 前查到的 6/30 財報，整個 Q4 都不會再查，Q3 公告後畫面仍停在 6/30。
+    # 改看資料本身的季度是否落後（fin_period.pick_targets）。每次仍只處理一批，API 用量上限不變。
+    import fin_period as FP
     try:
-        _existing_res = sb.table("financial_health_snapshot").select("symbol, scan_quarter").execute()
-        _done = {r["symbol"] for r in (_existing_res.data or []) if r.get("scan_quarter") == _this_quarter}
+        _existing = sb.table("financial_health_snapshot").select("symbol, quarter_date, scan_date").execute().data or []
     except Exception as e:
         print(f"[財報體質排程] 查詢既有快照失敗，視為全部還沒查：{e}")
-        _done = set()
+        _existing = []
 
-    remaining = [s for s in all_symbols if s not in _done]
-    print(f"[財報體質排程] 目標範圍共{len(all_symbols)}檔，本季({_this_quarter})已查過{len(_done)}檔，"
-          f"還缺{len(remaining)}檔。")
+    remaining = FP.pick_targets(all_symbols, _existing, datetime.now(TAIPEI_TZ).date())
+    _have = {r.get("symbol"): r for r in _existing}
+    print(f"[財報體質排程] 目標範圍共{len(all_symbols)}檔，待更新{len(remaining)}檔。")
     if not remaining:
-        print("[財報體質排程] 本季目標範圍內全部查過了，本次不用做事。")
+        print("[財報體質排程] 目標範圍內沒有需要更新的，本次不用做事。")
         return
 
-    _batch_size = int(os.environ.get("FINANCIAL_HEALTH_BATCH_SIZE") or "20")
+    _batch_size = _fin_health_batch_size()
     symbols = remaining[:_batch_size]
     print(f"[財報體質排程] 本次處理{len(symbols)}檔（還剩{max(0, len(remaining) - len(symbols))}檔"
           f"留給之後的觸發繼續補）。")
@@ -14123,6 +14387,10 @@ def stage_financial_health_scan(sb):
             # compute_full_signal_for()等既有呼叫端的一致做法。
             fh = fetch_financial_health(code, "")
             if fh is None:
+                _fail += 1
+                continue
+            # 【R74】抓回來沒有季度時不覆蓋既有有季度的值
+            if not fh.get("quarter_date") and (_have.get(code) or {}).get("quarter_date"):
                 _fail += 1
                 continue
             # 【R98續17修復，總指揮官指示方向C融合系統】原本只寫gross_margin/
@@ -14156,6 +14424,8 @@ def stage_financial_health_scan(sb):
         time.sleep(1)  # 跟broker_flows同樣的節流考量，對FinMind客氣一點
 
     print(f"[財報體質排程] 本批完成：{_ok}檔成功、{_fail}檔失敗（本批{len(symbols)}檔）。")
+    _lag = _fin_health_lag(sb, FP, all_symbols)
+    print(f"[財報體質排程] {_lag}")
     try:
         sb.table("system_run_log").insert({
             "run_date": run_date, "stage": "financial_health_scan",
@@ -14165,7 +14435,7 @@ def stage_financial_health_scan(sb):
             # 改用_ok>0判斷是否正常運作。
             "gate_status": "normal" if _ok > 0 else "error",
             "note": f"本季({_this_quarter})財報體質掃描本批：{_ok}成功/{_fail}失敗，"
-                    f"還缺{max(0, len(remaining) - len(symbols))}檔。",
+                    f"還缺{max(0, len(remaining) - len(symbols))}檔。{_lag}。",
         }).execute()
     except Exception as e:
         print(f"[財報體質排程] 寫入log失敗：{e}")
@@ -16790,7 +17060,7 @@ def main():
     print(f"🏷️ {SCHEDULER_VERSION}")
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", required=True,
-                        choices=["focus_list_build", "focus_track", "provisional_eval", "conflict_bt", "c8_card_split", "c8_mkt_bt", "c8_intraday_mkt", "cmd_playbook_bt", "hot_zone_bt", "wave_screen_5y", "counter_replay", "c6_track", "chuan_stop_bt", "short_open_card", "tail_prep", "tp_snap", "intraday_timing_bt", "intraday_combo_bt", "focus_tail_check", "mdj_archive", "close_backfill", "overnight_bt", "dt_broker_backfill", "price_verify", "broker_event_backfill", "card3_accept", "fm_cache_fill", "intraday_hist_backfill", "intraday_hist_analyze", "signal", "overnight_scan", "gate", "morning_exit", "time_stop_check",
+                        choices=["focus_list_build", "focus_track", "provisional_eval", "conflict_bt", "c8_card_split", "c8_mkt_bt", "c8_intraday_mkt", "cmd_playbook_bt", "hot_zone_bt", "wave_screen_5y", "counter_replay", "c6_track", "chuan_stop_bt", "short_open_card", "tail_prep", "tp_snap", "intraday_timing_bt", "intraday_combo_bt", "focus_tail_check", "mdj_archive", "close_backfill", "tpex_close_sync", "snapshot_hist_fetch", "inst_hist_fetch", "overnight_bt", "dt_broker_backfill", "price_verify", "broker_event_backfill", "card3_accept", "fm_cache_fill", "intraday_hist_backfill", "intraday_hist_analyze", "signal", "overnight_scan", "gate", "morning_exit", "time_stop_check",
                                 "nightly_analysis_report", "tail_entry", "health",
                                 "big_holder", "broker_flows", "broker_backfill", "broker_style", "disposal_watch", "threshold_calibration",
                                 "filter_backtest", "intraday_kbar", "intraday_snap", "diag_kbars_compare", "score_ab_compare",
@@ -17108,6 +17378,12 @@ def _dispatch_stage_body(sb, args):
         stage_overnight_bt(sb)
     elif args.stage == "close_backfill":
         run_close_backfill(sb, "-手動")
+    elif args.stage == "tpex_close_sync":
+        stage_tpex_close_sync(sb)
+    elif args.stage == "snapshot_hist_fetch":
+        stage_snapshot_hist_fetch(sb)
+    elif args.stage == "inst_hist_fetch":
+        stage_inst_hist_fetch(sb)
     elif args.stage == "intraday_execute":
         stage_intraday_execute(sb)
     elif args.stage == "intraday_force_exit":

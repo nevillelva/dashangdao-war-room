@@ -14,6 +14,14 @@ SENTINELS = ["9911", "98765.4", "9922", "9923", "9924", "9925", "哨兵", "87654
              "9944", "65432", "9955", "34567", "9966", "9977", "9988"]
 
 
+def found(text, sentinels=None):
+    """文字內出現的哨兵。數字哨兵左側不得接數字或小數點（避免時間戳、版面比例剛好含同樣數字而誤判）；
+    右側可接數字，所以 65432.1、98765.43、34567 之類的真值仍抓得到。"""
+    import re
+    return sorted(s for s in (sentinels or SENTINELS)
+                  if (re.search(r"(?<![0-9.])" + re.escape(s), text) if s[0].isdigit() else s in text))
+
+
 def _sp(sym, status, trade_type, **k):
     return dict({"id": int(sym), "symbol": sym, "name": "哨兵倉", "status": status, "trade_type": trade_type, "side": "long",
                  "trigger_source": "manual", "entry_date": "2026-12-01", "entry_price": 87654.32, "shares": 6000, "capital": 100000,

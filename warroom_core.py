@@ -7226,6 +7226,12 @@ def fetch_twse_pe_snapshot():
     return out
 
 
+# 【R71】最近一次 sync 的價量到齊狀態，供排程留紀錄：ok／pending（來源還不是當日）／partial（筆數明顯不足，整批退回）
+LAST_SNAPSHOT_PRICE = {}
+PRICE_MIN_COVERAGE = 0.9     # 正常日 98.6%～99.8%（其餘為當日無成交）
+_PRICE_COVERAGE_MIN_BASE = 100   # 母體太小時比例沒有意義，不套用
+
+
 def sync_twse_market_snapshot(sb, trade_date=None):
     """
     【R97續5新增，R97續6擴充月營收，R97續9擴充每日價量】排程端每個交易日
@@ -7261,6 +7267,17 @@ def sync_twse_market_snapshot(sb, trade_date=None):
               f"（可能非交易日），本次不寫入。")
         return 0
 
+    # 【R71】價量守門：缺太多就整批退回（不覆蓋既有值），並留下狀態讓呼叫端記錄、之後由 close_backfill 重試
+    base = len(set(pe.keys()) | set(price_value.keys()))
+    price_status = "ok" if price_value else "pending"
+    if price_value and base >= _PRICE_COVERAGE_MIN_BASE and len(price_value) < base * PRICE_MIN_COVERAGE:
+        price_status = "partial"
+    LAST_SNAPSHOT_PRICE.clear()
+    LAST_SNAPSHOT_PRICE.update({"date": trade_date, "status": price_status, "priced": len(price_value), "total": len(all_symbols)})
+    if price_status == "partial":
+        print(f"[sync_twse_market_snapshot] {trade_date} 價量只有 {len(price_value)}/{base} 檔，視為未到齊，本次不寫價量")
+        price_value = {}
+
     rows = []
     for sym in all_symbols:
         t86_row = t86.get(sym, {})
@@ -7288,26 +7305,29 @@ def sync_twse_market_snapshot(sb, trade_date=None):
             "source": "twse_official",
         })
         # 【2026-10-14】OpenAPI 價量只有最新交易日；日期不符時 price_value 為空，這時不能把 close/value/volume 以 None 寫進去
-        # （會蓋掉 close_backfill 已補好的值，10/9~10/13 就是這樣整批變空）。整批都沒有價量時三個欄位直接不放進 payload。
-        if price_value:
+        # （會蓋掉 close_backfill 已補好的值，10/9~10/13 就是這樣整批變空）。
+        # 【R71】改為逐檔判斷：這一檔沒有價量就不放三個欄位，既有有效值不會被 None 蓋掉。
+        if pv_row:
             rows[-1].update({"close_price": pv_row.get("close"), "trading_value": pv_row.get("trading_value"),
                              "trading_volume": pv_row.get("trading_volume")})
 
     # 分批寫入，避免單次upsert payload過大
+    # 【R71】有價量／無價量要分開送：同一批的欄位會取聯集，混在一起時缺欄位的列仍會被寫成 NULL。
     CHUNK = 500
     written = 0
-    for i in range(0, len(rows), CHUNK):
-        chunk = rows[i:i + CHUNK]
+    chunks = [part[i:i + CHUNK] for part in ([r for r in rows if "close_price" in r], [r for r in rows if "close_price" not in r])
+              for i in range(0, len(part), CHUNK)]
+    for i, chunk in enumerate(chunks):
         try:
             sb.table("twse_market_snapshot").upsert(
                 chunk, on_conflict="trade_date,symbol").execute()
             written += len(chunk)
         except Exception as e:
-            print(f"[sync_twse_market_snapshot] 第{i}-{i+len(chunk)}筆寫入失敗："
+            print(f"[sync_twse_market_snapshot] 第{i + 1}批（{len(chunk)}筆）寫入失敗："
                   f"{type(e).__name__}: {e}")
     print(f"[sync_twse_market_snapshot] {trade_date} 全市場快照同步完成，"
           f"共{written}/{len(rows)}檔（法人{len(t86)}檔／融資{len(margin)}檔／"
-          f"本益比{len(pe)}檔／營收{len(revenue)}檔／價量{len(price_value)}檔）")
+          f"本益比{len(pe)}檔／營收{len(revenue)}檔／價量{len(price_value)}檔／價量狀態 {price_status}）")
     return written
 
 
@@ -7621,7 +7641,9 @@ def fetch_twse_daily_price_value_snapshot(trade_date_yyyymmdd):
     回傳：{symbol: {'close': .., 'trading_value': .., 'trading_volume': ..}}
     """
     # 【2026-10-12】改用證交所 OpenAPI STOCK_DAY_ALL（政府資料開放授權）；原 www MI_INDEX 直連違反使用條款第6條。
-    # OpenAPI 只有最新交易日：回應日期與要求日期不同時回空（不誤植日期）。本函式在 stage_signal（台北 22:00）呼叫，屆時已更新。
+    # OpenAPI 只有最新交易日：回應日期與要求日期不同時回空（不誤植日期）。
+    # 【R71 實測更正】本函式在 stage_signal（台北 22:00）呼叫時來源「尚未」更新（2026-12-22 的檔案到隔日 05:20 才發布），
+    # 當日價量由隔日 05:30 早盤的 close_backfill 補寫。
     # 實證：2026-10-08 收盤價 1,083 檔總和與既有快照完全相同；規則（無收盤價整筆略過、只留一般股票）不變。
     import twse_openapi as _to
     want = f"{trade_date_yyyymmdd[:4]}-{trade_date_yyyymmdd[4:6]}-{trade_date_yyyymmdd[6:8]}"
@@ -9012,6 +9034,13 @@ def fetch_financial_health(symbol, token, progress_cb=None):
         result['free_cash_flow'] = round(op_cash[0] - abs(capex[0]), 0)
         result['ok'] = True
 
+    # 【R75】金融業沒有毛利／稅後淨利科目時，資料季度改取損益表（沒有就資產負債表）的最新日期。
+    if not result['quarter_date']:
+        for _df in (fs, bs):
+            if not _df.empty and 'date' in _df.columns:
+                result['quarter_date'] = str(_df['date'].max())
+                break
+
     _report(1.0, "完成")
     return result if result['ok'] else None
 
@@ -9471,6 +9500,10 @@ def evaluate_single_condition(cmd, card, c_sources=None, selected_k_patterns=Non
     c_kdj = str(card.get('kdj_str', ''))
     c_k_val = card.get('k_val')
 
+    # 【R74】法人資料不足時，依賴籌碼的指令（查3 地雷判斷、查4、查5）不得通過。
+    if card.get('inst_missing') and ("查3." in cmd or "查4." in cmd or "查5." in cmd):
+        return False
+
     if "情報雷達：" in cmd:
         return cmd.split("情報雷達：")[-1].strip() in c_sources
     if "情報黃金交叉" in cmd:
@@ -9667,7 +9700,7 @@ SMALLCAP_TIP = ("小型股：近 5 日平均成交金額排在上市股後 1/3�
                 "大型股 +0.87% → 小型股不追價；拉回型的做多主力（查3∧查2）小型股 +1.33%，不受影響。")
 
 
-def tags_html(matched, report=None, small=None, small_tip=None, exclude=("查2.", "查3.")):
+def tags_html(matched, report=None, small=None, small_tip=None, exclude=("查2.", "查3."), stats=True):
     """做多主力等清單的「標註」欄 HTML：每個其他命中的查X 一個可滑過的標籤（白話說明＋5 年回測數據）；小型股加提醒標籤。"""
     out = []
     seen = set()
@@ -9686,7 +9719,9 @@ def tags_html(matched, report=None, small=None, small_tip=None, exclude=("查2."
             continue
         lab, desc, key = base
         col = "#e67e22" if lab.startswith("⚠️") else ("#2ecc71" if lab.startswith("🩳") else "#888")
-        out.append(chip_html(lab, desc + (" " + cmd_stats_text(key, report) if key else ""), col))
+        if not stats:   # 【R73】唯讀：只留白話說明，回測數字不給
+            desc = desc.split("5 年回測")[0].split("回測")[0]
+        out.append(chip_html(lab, desc + (" " + cmd_stats_text(key, report) if key and stats else ""), col))
     if small:
         out.append(chip_html("⚠️小型股", small_tip or SMALLCAP_TIP, "#e74c3c"))
     return "".join(out) or "—"
@@ -10405,15 +10440,8 @@ def is_instant_exit_artifact(r):
     【2026-10-05 查出】舊版尾盤出場檢查在「同一輪剛進場的單」上也立即判斷，結果 entry_price == exit_price、報酬 0.00% 的
     「進場即出場」假單（波段單：做空 405/703、做多 70/303）。它們不是真實交易，會把勝率/平均報酬/樣本數全部帶偏
     （做空勝率看起來 24%，剔除後約 57%）。程式已在 10/5 修掉(_entered_ids)，這個函式用來在統計時把歷史假單排除。
-    判定：波段單、已結算、進出價完全相同、報酬為 0。真實交易剛好同價出場的機率很低（<3%），可接受。
+    判定集中在 ledger_stats.is_artifact：波段、進出同價、報酬 0，且同日或缺陷修正日（2026-10-05）前出場；之後隔夜平盤的單是真實交易，不排除。
     """
-    try:
-        if (r.get("trade_type") or "swing") != "swing":
-            return False
-        ep, xp = r.get("entry_price"), r.get("exit_price")
-        if ep is None or xp is None:
-            return False
-        return float(ep) == float(xp) and abs(float(r.get("realized_roi") or 0.0)) < 1e-9
-    except (TypeError, ValueError):
-        return False
+    from ledger_stats import is_artifact
+    return is_artifact(r)
 

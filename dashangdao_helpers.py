@@ -50,7 +50,7 @@ from warroom_core import (
     fetch_day_trading_info, fetch_industry_map_raw, fetch_institutional_history,
     fetch_mops_history_df, fetch_pe_history, fetch_revenue_history_lagged,
     fetch_tpex_disposal_stocks, fetch_twse_attention_stocks, fetch_twse_disposal_stocks,
-    safe_float, summarize_filter_backtest, is_instant_exit_artifact,
+    safe_float, summarize_filter_backtest,
     # 【R98續110第四輪新增】
     _parse_holding_level_lower, check_disposal_attention_status,
     fetch_twii_price_history, fetch_twii_regime_history,
@@ -1468,6 +1468,16 @@ def _pick_col(cols, must_all, must_none=()):
         if all(k in s for k in must_all) and not any(k in s for k in must_none):
             return c
     return None
+
+
+def t86_net_columns(cols):
+    """T86 CSV 表頭 → (外資, 投信, 自營商) 買賣超欄名。
+    【R75】「外陸資買賣超股數(不含外資自營商)」同時含「自營商」「買賣超」，自營商欄必須排除含「外」的欄位。"""
+    f = _pick_col(cols, ['外陸資', '買賣超']) or _pick_col(cols, ['外資', '買賣超'], ['自營'])
+    t = _pick_col(cols, ['投信', '買賣超'])
+    d = (_pick_col(cols, ['自營商', '買賣超'], ['外', '自行買賣', '避險'])
+         or _pick_col(cols, ['自營商', '買賣超'], ['外']))
+    return f, t, d
 
 
 def _detect_mops_industry(cols):
@@ -4374,17 +4384,19 @@ def get_symbol_performance(symbol):
                 .eq("symbol", str(symbol).strip()).execute())
     ok, res = _sb_safe(_do)
     rows = res.data if (ok and res is not None and getattr(res, "data", None)) else []
-    closed = [r for r in rows if r.get('status') == 'closed']
+    import ledger_stats as _ls
+    closed = _ls.performance_rows(rows)   # 【R71】影子單、假單不計入單檔績效
     holding = [r for r in rows if r.get('status') in ('holding', 'pending')]
-    wins = [r for r in closed if float(r.get('realized_pnl') or 0) > 0]
-    total_pnl = sum(float(r.get('realized_pnl') or 0) for r in closed)
+    v = _ls.net_view(closed)   # 【R72】主欄一律扣成本；帳面值只供對帳
     stats = {
         'closed_count': len(closed),
         'holding_count': len(holding),
-        'win_rate': round(100.0 * len(wins) / len(closed), 1) if closed else None,
-        'total_pnl': round(total_pnl, 0),
-        'avg_roi': round(sum(float(r.get('realized_roi') or 0) for r in closed) / len(closed), 2)
-                   if closed else None,
+        'covered_count': v['涵蓋筆數'],
+        'missing_note': v['缺漏'],
+        'win_rate': None if v['勝率%'] is None else round(v['勝率%'], 1),
+        'total_pnl': v['損益'],
+        'avg_roi': v['平均報酬%'],
+        'book_pnl': v['帳面損益'],
     }
     return closed, holding, stats
 
@@ -4952,11 +4964,11 @@ def render_sector_winrate_panel(by_sector, ref):
                     name = lab
                 else:
                     name = "🔴做多（舊評分規則）" if r["side"] == "long" else "🔵做空"
-                rows.append({"方向": name, "族群": r["sector"], "筆數": r["n"], "勝率%": r["win_pct"],
-                             "平均報酬%": r["avg_roi_pct"], "樣本": "⚠️太少" if r["n"] < 10 else ""})
+                rows.append({"方向": name, "族群": r["sector"], "筆數": r["n"], "扣成本勝率%": r["win_pct"],
+                             "扣成本平均報酬%": r["avg_roi_pct"], "樣本": "⚠️太少" if r["n"] < 10 else ""})
         st.markdown("**模擬倉已實現實績（依族群）**")
         if rows:
-            st.dataframe(_style_pnl_columns(pd.DataFrame(rows), ['平均報酬%']), width="stretch", hide_index=True)
+            st.dataframe(_style_pnl_columns(pd.DataFrame(rows), ['扣成本平均報酬%']), width="stretch", hide_index=True)
             st.caption("模擬倉只有約一個月、單一盤勢；每個族群多半只有個位數筆數，「⚠️太少」者勝率不具參考價值。"
                        "要看較可靠的族群勝率，請看下方「近 2 年回測參考」。")
         else:
@@ -4988,22 +5000,29 @@ def render_sector_winrate_panel(by_sector, ref):
                    "樣本數少（尤其做空）時請勿單看勝率。")
 
 
+def _net_roi_rows(rows):
+    """【R72】族群統計一律用扣成本報酬；算不出扣成本值的列略過，不拿帳面值混入。回傳複本。"""
+    import ledger_stats as _ls
+    return [{**r, "realized_roi": v} for r, v in ((r, _ls.net_roi(r)) for r in rows or []) if v is not None]
+
+
 def sector_winrate_table(rows):
     """已實現交易(list of dict：symbol/side/realized_roi)依『族群×方向』統計，回傳可直接顯示的列。失敗回空 list。"""
     try:
-        out = _sector.winrate_by_sector(rows, get_sector_map())
+        out = _sector.winrate_by_sector(_net_roi_rows(rows), get_sector_map())
     except Exception as e:
         print(f"[族群勝率] 統計失敗：{type(e).__name__}: {e}")
         return []
     return [{"方向": "🔴做多" if r["side"] == "long" else "🔵做空", "族群": r["sector"], "筆數": r["n"],
-             "勝率%": r["win_pct"], "平均報酬%": r["avg_roi_pct"], "樣本": "⚠️太少" if r["n"] < 10 else ""} for r in out]
+             "扣成本勝率%": r["win_pct"], "扣成本平均報酬%": r["avg_roi_pct"], "樣本": "⚠️太少" if r["n"] < 10 else ""} for r in out]
 
 
 def _by_sector_safe(old_closed, bt_closed):
     """已實現交易依『族群×方向』統計（不混全體市場）。任何失敗回空，不影響原本績效統計。"""
     try:
         smap = get_sector_map()
-        return {'old': _sector.winrate_by_sector(old_closed, smap), 'bt': _sector.winrate_by_sector(bt_closed, smap)}
+        return {'old': _sector.winrate_by_sector(_net_roi_rows(old_closed), smap),
+                'bt': _sector.winrate_by_sector(_net_roi_rows(bt_closed), smap)}
     except Exception as e:
         print(f"[族群勝率] 統計失敗（不影響績效表）：{type(e).__name__}: {e}")
         return {'old': [], 'bt': []}
@@ -5011,39 +5030,30 @@ def _by_sector_safe(old_closed, bt_closed):
 
 def get_system_portfolio_stats():
     """
-    【V160 A階段】系統模擬倉績效統計：分多空兩組，算已實現勝率/報酬 + 未實現持倉。
-    回傳 dict。
+    系統模擬倉績效統計。口徑集中在 ledger_stats（【R71】原本「做多（舊評分規則）」與「做空」把舊波段、當沖、
+    影子單混在一起；已平倉也沒分頁，超過 1000 列會默默少算）。
     """
+    import ledger_stats as _ls
     holding = sb_get_system_holdings('holding')
-    closed = sb_get_system_holdings('closed')
 
-    def _side_stats(records, side):
-        subset = [r for r in records if r.get('side') == side]
-        if not subset:
-            return {'筆數': 0, '勝率%': None, '平均報酬%': None, '總損益': 0}
-        rois = [float(r.get('realized_roi', 0) or 0) for r in subset]
-        pnls = [float(r.get('realized_pnl', 0) or 0) for r in subset]
-        wins = sum(1 for x in rois if x > 0)
-        return {'筆數': len(subset), '勝率%': round(wins / len(subset) * 100, 1),
-                '平均報酬%': round(sum(rois) / len(rois), 2), '總損益': round(sum(pnls), 0)}
-
-    # 【2026-10-05】排除歷史「進場即出場」假單（進出價相同、報酬 0），只留真實交易做統計
-    _artifacts = [r for r in closed if is_instant_exit_artifact(r)]
-    closed = [r for r in closed if not is_instant_exit_artifact(r)]
-    # 回測規則(swing_bt)獨立成一列，不混進舊規則的「做多」數字（兩者勝率差很多，混在一起會誤導）
-    _old_closed = [r for r in closed if r.get('trade_type') != 'swing_bt']
-    _bt_closed = [r for r in closed if r.get('trade_type') == 'swing_bt']
+    def _do():
+        import warroom_core as _wc_pg
+        return _wc_pg.sb_fetch_all(lambda: SUPABASE_CONN.table("system_portfolio").select("*").eq("status", "closed").order("id"))
+    ok, rows = _sb_safe(_do)
+    parts = _ls.split(rows if ok and rows else [])
+    closed, artifacts = parts["performance"], parts["artifact"]
     return {
-        'artifact_count': len(_artifacts),
-        'artifact_long': sum(1 for r in _artifacts if r.get('side') == 'long'),
-        'artifact_short': sum(1 for r in _artifacts if r.get('side') == 'short'),
-        'long_closed': _side_stats(_old_closed, 'long'),
-        'short_closed': _side_stats(_old_closed, 'short'),
-        'bt_closed': _side_stats(_bt_closed, 'long'),
-        'by_sector': _by_sector_safe(_old_closed, _bt_closed),
+        'closed_loaded': bool(ok),
+        'artifact_count': len(artifacts),
+        'artifact_long': sum(1 for r in artifacts if r.get('side') == 'long'),
+        'artifact_short': sum(1 for r in artifacts if r.get('side') == 'short'),
+        'shadow_count': len(parts["shadow"]),
+        'invalid_count': len(parts["invalid"]),
+        'buckets': {k: dict(_ls.summarize(v), 口徑=_ls.fee_label(v)) for k, v in _ls.by_bucket(closed).items()},
+        'by_sector': _by_sector_safe([r for r in closed if _ls.kind(r) == 'swing'], [r for r in closed if _ls.kind(r) == 'swing_bt']),
         'holding_count': len(holding),
         'holding': holding,
-        'closed': closed,   # 【V160 新增】原始已結算清單，供績效摘要表的細節展開用
+        'closed': closed,   # 績效母體（不含影子單與假單），供明細與風險指標用
     }
 
 
@@ -6233,6 +6243,9 @@ VIEWER_PUBLIC_COLUMNS = {
                      "price_1y_date vol_1y mdd_1y sharpe_1y beta_1y aum_twd units_out aum_date holdings_date holdings_source"),
     "etf_price_daily": _c("symbol trade_date close source updated_at"),
     "stock_shares_outstanding": _c("symbol shares updated_at last_attempt_at"),
+    # 【R73】價格大幅跳動清單與查證結果（公開行情＋公開來源網址）；唯讀缺它會把未查證的價格算進組合回測
+    "etf_price_jumps": _c("symbol prev_date jump_date prev_close close"),
+    "etf_price_qc": _c("symbol jump_date status factor source_url evidence"),
     "intraday_5min_bars": _c("id symbol trade_date bar_time open high low close volume sample_count created_at outer_volume inner_volume"),
     "live_quote_cache": _c("symbol price quote_time quote_date change_pct open high low prev_close updated_at"),
     # 由公開資料算出的市場面分析（不含持倉、成本、損益）
@@ -6267,6 +6280,7 @@ VIEWER_CONFIG_KEYS = frozenset({
     "trail_stop_activate_mult", "rotation_scan_cache", "taiex_last",
     "industry_map_backup_cache", "mis_circuit_breaker_enabled", "etf_corp_actions_v1",
     "etf_no_trade_v1", "sector_map_v1",
+    "etf_price_sync_state_v1",   # 【R73】各 ETF 最後同步日（公開市場資料）；缺它唯讀的股債配置會誤報沒有價格
 })
 # 依查詢條件放行：(欄位, 允許判斷)。沒帶這個條件的查詢一律回空。
 VIEWER_KEYED_TABLES = {

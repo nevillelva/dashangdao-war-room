@@ -163,6 +163,9 @@ on:
           - diag_issuer_lists
           - b4_macd_backfill
           - tpex_broker_sync
+          - tpex_close_sync
+          - snapshot_hist_fetch
+          - inst_hist_fetch
           - ai_key_probe
           - etf_issuer_scan
           - etf_twse_scan
@@ -230,6 +233,26 @@ on:
         required: false
         default: ''
         type: string
+      financial_health_batch_size:
+        description: 'financial_health_scan 每批檔數（留空＝20，上限 100；每檔 3 次 FinMind）'
+        required: false
+        default: ''
+      tpex_close_mode:
+        description: '【只給 tpex_close_sync】dry = 乾跑（只抓取與驗證，不寫入上櫃收盤，預設）；write = 實際寫入'
+        required: false
+        default: 'dry'
+        type: choice
+        options:
+          - dry
+          - write
+      hist_mode:
+        description: '【只給 snapshot_hist_fetch／inst_hist_fetch】dry = 乾跑（抽 3 檔驗證來源、不寫入，預設）；write = 寫入私有暫存（不寫正式表）'
+        required: false
+        default: 'dry'
+        type: choice
+        options:
+          - dry
+          - write
 
 # 【2026-10-07】防呆：①同一階段（或同一條 cron）不並行，排隊中的重複觸發只保留最新一個（不取消執行中的）；
 # ②整個 job 最長 90 分鐘（最長的 signal 約 25~39 分鐘），避免卡住時燒滿預設的 6 小時。
@@ -302,10 +325,13 @@ jobs:
           INTRADAY_KBAR_TEST_MINUTES: ${{ github.event.inputs.test_minutes }}
           DIAG_SYMBOL: ${{ github.event.inputs.diag_symbol }}
           BT_DRY_RUN: ${{ github.event.inputs.bt_dry_run }}
+          TPEX_CLOSE_DRY: ${{ github.event.inputs.tpex_close_mode != 'write' && '1' || '0' }}
+          SNAP_HIST_DRY: ${{ github.event.inputs.hist_mode != 'write' && '1' || '0' }}
           BT_RISK_FAIL_CLOSED: "1"   # WIN-01：swing_bt 新單風控 fail-closed（2026-12-10 使用者核准啟用；關閉＝刪除此行）
           PREMARKET_DRY: ${{ github.event.inputs.premarket_mode == 'dry' && '1' || '' }}
           PREMARKET_FORCE: ${{ github.event.inputs.premarket_mode == 'force' && '1' || '' }}
           BACKFILL_SHARES_BATCH_SIZE: ${{ github.event.inputs.backfill_shares_batch_size }}
+          FINANCIAL_HEALTH_BATCH_SIZE: ${{ github.event.inputs.financial_health_batch_size }}
           BROKER_FLOWS_BATCH_SIZE: 30
           BACKFILL_BS_BATCH_SIZE: 250
           BACKFILL_IS_BATCH_SIZE: 250

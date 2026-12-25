@@ -219,5 +219,22 @@ def fetch_fail(url, params): raise RuntimeError("timeout")
 corp6, m6 = S.sync_corporate_actions(sb6, fetch_fail, [], td)
 check("公司行為抓取失敗沿用上次", corp6.get("splits") == [{"symbol": "0050"}] and "沿用" in m6, m6)
 
+# R74：未能交叉比對要分原因；無現價也要計數（原本默默算成沒問題）
+sb7 = FakeSB([{"symbol": "0050", "market": "twse", "last_price": 100, "price_date": "2026-09-01", "active": True},
+              {"symbol": "00679B", "market": "tpex", "last_price": 30, "price_date": "2026-09-02", "active": True},
+              {"symbol": "0056", "market": "twse", "last_price": None, "price_date": None, "active": True}])
+def fetch7(url, params):
+    return {"data": [{"stock_id": params["data_id"], "date": "2026-10-09", "close": 50}]}
+msg7, s7 = S.run_price_sync(sb7, fetch7, today=dt.date(2026, 10, 12), sleep=lambda *_: None, corp={})
+check("未能比對依市場分類", s7["unverified"] == 2 and s7["unverified_by_market"] == {"tpex": 1, "twse": 1}, s7)
+check("訊息寫出原因與最舊現價日", "現價日早於抓取資料" in msg7 and "2026-09-01" in msg7 and "上櫃 1" in msg7, msg7)
+check("無現價可比另外計數", s7["no_master_price"] == 1 and "無現價可比 1" in msg7, (s7, msg7))
+
+import etf_core as E
+ms = [{"symbol": "A", "last_price": 1, "price_date": "2026-12-24"}, {"symbol": "B", "last_price": 1, "price_date": "2026-12-09"},
+      {"symbol": "C", "last_price": 1, "price_date": "2026-12-18"}, {"symbol": "D", "last_price": None, "price_date": None}]
+check("現價過舊檔數（落後最新超過 7 天）", E.stale_price_count(ms) == 1, E.stale_price_count(ms))
+check("沒有資料＝0", E.stale_price_count([]) == 0)
+
 print("\n全部通過" if not FAIL else f"\n失敗 {FAIL}")
 raise SystemExit(1 if FAIL else 0)

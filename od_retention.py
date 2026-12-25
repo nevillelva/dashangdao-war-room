@@ -25,6 +25,7 @@ OD_RETENTION = {
     # 每檔每天一列、量最大、讀取端只看最新值
     "pledge": 30, "qfii_otc": 20, "sbl_otc": 20,
     "margin_otc": 45,                      # 融資趨勢讀最近 30 筆
+    "close_otc": 400,                      # 上櫃收盤；與上市快照 twse_market_snapshot 同保留天數
     "daytrade_flag": 60, "short_suspend": 60, "trade_status": 60, "attention_note": 60,
     "material_news": 60, "insider_transfer": 60,
     "trust_hold_est": 90,                  # 之後拿來對照下一季 SITCA

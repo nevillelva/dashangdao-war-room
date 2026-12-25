@@ -18,6 +18,7 @@ import etf_dca as D
 import etf_portfolio as PF
 import etf_combo as CB
 import etf_qc as QC
+from dashangdao_helpers import is_admin
 
 TPE = dt.timezone(dt.timedelta(hours=8))
 
@@ -104,7 +105,7 @@ def _render_holdings_tab(sb, master, name_map, held_values, today):
         return
     snaps = _snapshots(hrows)
     if not snaps:
-        st.info("還沒有持股資料。到 GitHub Actions 手動執行「ETF持股與規模同步」，之後每個交易日 19:50 自動更新。")
+        st.info("還沒有持股資料。" + ("到 GitHub Actions 手動執行「ETF持股與規模同步」，之後每個交易日 19:50 自動更新。" if is_admin() else "系統每個交易日晚間自動更新。"))
         return
     mm = {m["symbol"]: m for m in master}
     st.warning("持股資料已停止自動更新（2026-10-12）：元大、復華官網與 MoneyDJ 的使用條款不允許未經授權以程式取用或重製資料，"
@@ -504,9 +505,14 @@ def _render_dca(master, events, today, apply_nhi, apply_fee):
 
 
 def _price_state(sb):
-    """各檔最後同步日（etf_price_sync 寫入的 system_config 狀態；手動匯入也會更新）。"""
-    st_ = _cfg_read(sb, "etf_price_sync_state_v1", {})
-    return {k: str(v) for k, v in st_.items() if v}
+    """各檔最後同步日（etf_price_sync 寫入的 system_config 狀態；手動匯入也會更新）。
+    【R73】讀不到或內容壞掉一律丟例外：呼叫端要把「來源失敗」跟「沒有紀錄」分開顯示。"""
+    r = sb.table("system_config").select("config_value").eq("config_key", "etf_price_sync_state_v1").limit(1).execute().data or []
+    if not r:
+        return {}
+    v = r[0]["config_value"]
+    v = json.loads(v) if isinstance(v, str) else v
+    return {k: str(x) for k, x in v.items() if x}
 
 
 def _load_prices(sb, sym):
@@ -548,36 +554,42 @@ def _render_portfolio(master, events, sb):
     if sb is None:
         st.error("Supabase 未連線，無法讀取價格資料。")
         return
+    st.caption("這是公開歷史價格的試算，不需要持倉或買賣紀錄。")
     _last = {m["symbol"]: m.get("last_price") for m in master if m.get("last_price") not in (None, "")}
-    state = _price_state(sb)
-    with st.expander("⬆️ 手動補充價格（貼上 CSV，會經過同樣的驗證）", expanded=False):
-        st.caption("格式：symbol,date,close（或 FinMind 原生欄位 stock_id,date,…,close）。來源網址必填（https）。")
-        p_url = st.text_input("資料來源網址（https）", key="etf_pf_url")
-        p_csv = st.text_area("貼上 CSV", height=160, key="etf_pf_csv")
-        if st.button("驗證並寫入", key="etf_pf_save"):
-            _syms = [m["symbol"] for m in master]
-            _ok, _res = PF.parse_price_csv(p_csv, _syms, p_url)
-            if not _ok:
-                st.error("退回：" + "；".join(_res))
-            else:
-                _okc, _probs = PF.cross_check(_res, _last)
-                if not _okc:
-                    st.error("退回（與現價不符）：" + "；".join(_probs))
+    try:
+        state = _price_state(sb)
+    except Exception as e:
+        st.error(f"價格同步狀態讀取失敗（資料來源錯誤，不代表沒有價格）：{type(e).__name__}。請稍後重新整理。")
+        return
+    if is_admin():
+        with st.expander("⬆️ 手動補充價格（貼上 CSV，會經過同樣的驗證）", expanded=False):
+            st.caption("格式：symbol,date,close（或 FinMind 原生欄位 stock_id,date,…,close）。來源網址必填（https）。")
+            p_url = st.text_input("資料來源網址（https）", key="etf_pf_url")
+            p_csv = st.text_area("貼上 CSV", height=160, key="etf_pf_csv")
+            if st.button("驗證並寫入", key="etf_pf_save"):
+                _syms = [m["symbol"] for m in master]
+                _ok, _res = PF.parse_price_csv(p_csv, _syms, p_url)
+                if not _ok:
+                    st.error("退回：" + "；".join(_res))
                 else:
-                    try:
-                        import etf_price_sync as PS
-                        for _sym, _rows in _res.items():
-                            PS.upsert_manual(sb, _sym, _rows, p_url)
-                            _mx = max(d for d, _ in _rows)
-                            if _mx > state.get(_sym, ""):
-                                state[_sym] = _mx
-                        _cfg_save(sb, "etf_price_sync_state_v1", state)
-                        st.success(f"已寫入 {len(_res)} 檔（{sum(len(v) for v in _res.values())} 筆）。")
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"寫入失敗：{type(e).__name__}: {e}")
+                    _okc, _probs = PF.cross_check(_res, _last)
+                    if not _okc:
+                        st.error("退回（與現價不符）：" + "；".join(_probs))
+                    else:
+                        try:
+                            import etf_price_sync as PS
+                            for _sym, _rows in _res.items():
+                                PS.upsert_manual(sb, _sym, _rows, p_url)
+                                _mx = max(d for d, _ in _rows)
+                                if _mx > state.get(_sym, ""):
+                                    state[_sym] = _mx
+                            _cfg_save(sb, "etf_price_sync_state_v1", state)
+                            st.success(f"已寫入 {len(_res)} 檔（{sum(len(v) for v in _res.values())} 筆）。")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"寫入失敗：{type(e).__name__}: {e}")
     if not state:
-        st.info("尚未有價格資料。等待排程『etf_price_sync』執行（或手動執行該 stage），之後這裡會列出可選的 ETF。")
+        st.info("尚未有價格資料（資料庫沒有任何同步紀錄）。" + ("等待排程『etf_price_sync』執行（或手動執行該 stage），之後這裡會列出可選的 ETF。" if is_admin() else "系統同步後會列出可選的 ETF。"))
         return
     names = {m["symbol"]: (m.get("name") or "") for m in master}
     st.dataframe(pd.DataFrame([{"代號": s_, "名稱": names.get(s_, ""), "最後同步日": d_}
@@ -598,7 +610,15 @@ def _render_portfolio(master, events, sb):
             _info[lbl] = {"divs": len(divs), "first_div": divs[0][0] if divs else "", "splits": len(sps),
                           "breaks": PF.count_breaks(rows, splits=sps)}
             return PF.monthly_returns(PF.total_return_daily(rows, divs, splits=sps)) if len(rows) >= 2 else {}
-        _sm, _bm = _monthly(stock_lbl), _monthly(bond_lbl)
+        try:
+            _missing = [_opts[x] for x in (stock_lbl, bond_lbl) if len(_load_prices(sb, _opts[x])) < 2]
+            if _missing:
+                st.warning(f"這幾檔沒有價格資料，無法試算（不以其他價格代替）：{'、'.join(_missing)}")
+                return
+            _sm, _bm = _monthly(stock_lbl), _monthly(bond_lbl)
+        except Exception as e:
+            st.error(f"價格讀取失敗（資料來源錯誤）：{type(e).__name__}。請稍後重試。")
+            return
         _r = PF.mix_backtest(_sm, _bm, sw / 100.0)
         if _r["period"] is None:
             st.warning("兩檔沒有重疊的月份，無法試算。")
@@ -627,7 +647,7 @@ def _cached_prices(_sb, sym):
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def _cached_qc_raw(_sb):
+def _cached_qc_raw(_sb, role=None):   # role 進快取鍵
     """【2026-10-13】價格跳動查證所需資料（大幅跳動清單、官方分割、除息、人工查證結果），15 分鐘讀一次。
     讀取失敗回傳 None，畫面改為保守處理（不開放組合回測），不假裝沒事。"""
     try:
@@ -666,7 +686,7 @@ def _render_combo_backtest(sb, master, name_map):
         return
     # 【2026-10-13 老闆指示】價格有大幅跳動的 ETF：先查證、再標記。沒查到依據的只標「資料待確認」並暫不開放選用，
     # 不直接說資料異常；查證完成（登錄到 etf_price_qc）後自動開放。
-    _raw = _cached_qc_raw(sb)
+    _raw = _cached_qc_raw(sb, is_admin())
     if _raw is None:
         st.warning("價格跳動的查證資料暫時讀不到，為避免把未確認的價格算進報酬，組合回測先不開放；稍後重新整理再試。")
         return
@@ -800,277 +820,292 @@ def render_etf_tab(sb):
         st.error(f"讀取 ETF 資料表失敗：{type(e).__name__}: {e}")
         return
     if not master:
-        st.warning("ETF 資料還沒同步。到 GitHub Actions 手動執行 `system_scheduler`（stage 選 `etf_dividend_sync`），"
-                   "之後每個交易日 19:40 會自動更新。")
+        st.warning("ETF 資料還沒同步。" + ("到 GitHub Actions 手動執行 `system_scheduler`（stage 選 `etf_dividend_sync`），"
+                   "之後每個交易日 19:40 會自動更新。" if is_admin() else "系統每個交易日晚間自動更新。"))
+    _gone = E.drop_delisted_prices(master, (_cfg_read(sb, "etf_corp_actions_v1", {}) or {}).get("delisted"), today)
+    if _gone:
+        st.caption(f"{len(_gone)} 檔 ETF 已終止上市（{'、'.join(_gone[:6])}），最後成交價不再當作現價計算。")
     price_map = {m["symbol"]: m.get("last_price") for m in master}
     name_map = {m["symbol"]: (m.get("name") or "") for m in master}
     last_upd = max((str(m.get("price_date") or "") for m in master), default="")
-    st.caption(f"資料更新：現價 {last_upd or '—'}｜ETF {len(master)} 檔、配息事件 {len(events)} 筆。"
+    _n_old = E.stale_price_count(master)
+    if _n_old:
+        st.warning(f"有 {_n_old} 檔 ETF 的現價日期比最新日早超過 7 天（現價來源未更新），以這些現價算出的張數與殖利率僅供參考。")
+    st.caption(f"資料更新：現價（最新一檔） {last_upd or '—'}｜ETF {len(master)} 檔、配息事件 {len(events)} 筆。"
                "配息為「過去實際配息」推算，**不代表未來會配相同金額**；發放日若資料源沒提供，以該檔歷史「除息→發放」天數中位數估算（標示「估」）。")
 
     # 【P3｜2026-10-12】貼上公告：老闆手動複製，系統解析＋核對事件表後才寫入（不自動抓取網頁）
-    with st.expander("📋 貼上投信公告（手動複製→解析→核對事件表→確認寫入）", expanded=False):
-        st.caption("到證交所或投信頁面，『手動』複製該檔收益分配公告的文字貼上。系統會解析占比與除息日，並核對事件表的除息日與配發金額。"
-                   "來源網址必填（https）。這裡不會自動抓取網頁。")
-        pc1, pc2 = st.columns([1, 3])
-        p_sym = pc1.text_input("ETF 代號", key="etf_paste_sym", placeholder="例如 00940")
-        p_url = pc2.text_input("來源網址（https）", key="etf_paste_url", placeholder="公告頁面的網址")
-        p_txt = st.text_area("貼上公告文字", height=160, key="etf_paste_txt")
-        if st.button("解析與核對", key="etf_paste_check"):
-            _res = P.check_paste(p_txt, p_sym, p_url, events)
-            _res["_sym"], _res["_url"] = str(p_sym or "").strip().upper(), str(p_url or "").strip()
-            st.session_state["etf_paste_res"] = _res
-        _pr = st.session_state.get("etf_paste_res")
-        if _pr:
-            if not _pr["ok"]:
-                st.error("退回：" + _pr["reason"])
-            else:
-                _p = _pr["parsed"]
-                _c = _p["composition"]
-                st.success(f"核對通過：{_pr['row']['symbol']} 除息日 {_pr['row']['ex_date']}｜公告金額 {_p['amount']} 元＝事件表 {_pr['cash']} 元")
-                st.caption(f"占比（投信預估）：股利(54C) {_c.get('div', 0) * 100:.2f}%｜利息(5A) {_c.get('int', 0) * 100:.2f}%｜"
-                           f"資本利得 {_c.get('gain', 0) * 100:.2f}%｜平準金 {_c.get('eq', 0) * 100:.2f}%｜權利金 {_c.get('prem', 0) * 100:.2f}%｜其他 {_c.get('oth', 0) * 100:.2f}%")
-                _led_now = _cfg_read(sb, "etf_composition_v1", {})
-                _old = next((r for r in _led_now.get(_pr["row"]["symbol"], []) if r.get("ex_date") == _pr["row"]["ex_date"]), None)
-                if _old and _old.get("ratio_54c") is not None:
-                    st.warning(f"此除息日已有占比 {float(_old['ratio_54c']) * 100:.2f}%（來源：{_old.get('source', '')}）；確認寫入會以本次公告覆寫。")
-                if st.button("✅ 確認寫入台帳", key="etf_paste_write", type="primary"):
-                    _all_ex = {}
-                    for _e in events or []:
-                        _all_ex.setdefault(str(_e.get("symbol") or "").strip().upper(), set()).add(str(_e.get("ex_date") or "")[:10])
-                    _new, _applied, _rej = E.apply_sourced(_led_now, [_pr["row"]], E.latest_ex_by_symbol(events), min_sources=1, all_ex=_all_ex)
-                    if _applied:
-                        try:
-                            _cfg_save(sb, "etf_composition_v1", _new)
-                            st.session_state.pop("etf_paste_res", None)
-                            _load_market.clear()
-                            st.rerun()
-                        except Exception as e:
-                            st.error(f"寫入失敗：{type(e).__name__}: {e}")
-                    else:
-                        st.error("台帳驗證未通過：" + "；".join(r for _, r in _rej))
+    if is_admin():
+        with st.expander("📋 貼上投信公告（手動複製→解析→核對事件表→確認寫入）", expanded=False):
+            st.caption("到證交所或投信頁面，『手動』複製該檔收益分配公告的文字貼上。系統會解析占比與除息日，並核對事件表的除息日與配發金額。"
+                       "來源網址必填（https）。這裡不會自動抓取網頁。")
+            pc1, pc2 = st.columns([1, 3])
+            p_sym = pc1.text_input("ETF 代號", key="etf_paste_sym", placeholder="例如 00940")
+            p_url = pc2.text_input("來源網址（https）", key="etf_paste_url", placeholder="公告頁面的網址")
+            p_txt = st.text_area("貼上公告文字", height=160, key="etf_paste_txt")
+            if st.button("解析與核對", key="etf_paste_check"):
+                _res = P.check_paste(p_txt, p_sym, p_url, events)
+                _res["_sym"], _res["_url"] = str(p_sym or "").strip().upper(), str(p_url or "").strip()
+                st.session_state["etf_paste_res"] = _res
+            _pr = st.session_state.get("etf_paste_res")
+            if _pr:
+                if not _pr["ok"]:
+                    st.error("退回：" + _pr["reason"])
+                else:
+                    _p = _pr["parsed"]
+                    _c = _p["composition"]
+                    st.success(f"核對通過：{_pr['row']['symbol']} 除息日 {_pr['row']['ex_date']}｜公告金額 {_p['amount']} 元＝事件表 {_pr['cash']} 元")
+                    st.caption(f"占比（投信預估）：股利(54C) {_c.get('div', 0) * 100:.2f}%｜利息(5A) {_c.get('int', 0) * 100:.2f}%｜"
+                               f"資本利得 {_c.get('gain', 0) * 100:.2f}%｜平準金 {_c.get('eq', 0) * 100:.2f}%｜權利金 {_c.get('prem', 0) * 100:.2f}%｜其他 {_c.get('oth', 0) * 100:.2f}%")
+                    _led_now = _cfg_read(sb, "etf_composition_v1", {})
+                    _old = next((r for r in _led_now.get(_pr["row"]["symbol"], []) if r.get("ex_date") == _pr["row"]["ex_date"]), None)
+                    if _old and _old.get("ratio_54c") is not None:
+                        st.warning(f"此除息日已有占比 {float(_old['ratio_54c']) * 100:.2f}%（來源：{_old.get('source', '')}）；確認寫入會以本次公告覆寫。")
+                    if st.button("✅ 確認寫入台帳", key="etf_paste_write", type="primary"):
+                        _all_ex = {}
+                        for _e in events or []:
+                            _all_ex.setdefault(str(_e.get("symbol") or "").strip().upper(), set()).add(str(_e.get("ex_date") or "")[:10])
+                        _new, _applied, _rej = E.apply_sourced(_led_now, [_pr["row"]], E.latest_ex_by_symbol(events), min_sources=1, all_ex=_all_ex)
+                        if _applied:
+                            try:
+                                _cfg_save(sb, "etf_composition_v1", _new)
+                                st.session_state.pop("etf_paste_res", None)
+                                _load_market.clear()
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"寫入失敗：{type(e).__name__}: {e}")
+                        else:
+                            st.error("台帳驗證未通過：" + "；".join(r for _, r in _rej))
     with st.expander("⚙️ 稅費設定", expanded=False):
         c1, c2 = st.columns(2)
         apply_nhi = c1.checkbox("扣二代健保補充保費 2.11%（單次給付 ≥ 2 萬才扣）", value=True, key="etf_nhi")
         apply_fee = c2.checkbox("扣配息匯費 10 元／筆", value=True, key="etf_fee")
-        # 【P2 逐檔確認】取代原本的全域勾選：每檔附來源才生效
-        st.markdown("**債券 ETF 健保口徑：逐檔確認為海外利息（不計二代健保）**")
-        st.caption("依據：富蘭克林華美投信稱債券型 ETF 配息多數來自海外、不列入補充保費（uanalyze 2025-11-06 轉載），但未逐檔列出。"
-                   "因此只對你逐檔確認、附來源（例如投信公開說明書或基金資訊頁）的債券 ETF 生效；未確認者沿用預設占比（保守計入）。"
-                   "有台帳占比或人工覆寫者不受影響。")
-        _bond_list = sorted(m["symbol"] for m in master if E.etf_kind(m["symbol"], m.get("name") or "") == "bond")
-        with st.form("etf_bond_confirm_form", clear_on_submit=True):
-            bc = st.columns([2, 3, 2])
-            b_sym = bc[0].selectbox("債券 ETF", [s_ for s_ in _bond_list if s_ not in _bond_ok] or ["（皆已確認）"])
-            b_url = bc[1].text_input("來源網址（https）", placeholder="投信公開說明書／基金資訊頁")
-            b_note = bc[2].text_input("備註", placeholder="例：投資美國公債")
-            if st.form_submit_button("確認此檔為海外利息"):
-                _err = E.validate_bond_confirm(b_sym, E.etf_kind(b_sym, name_map.get(b_sym, "")), b_url, [m["symbol"] for m in master])
-                if _err:
-                    st.error(_err)
-                else:
-                    _bond_ok[b_sym] = {"source": b_url.strip(), "note": (b_note or "").strip(), "confirmed_at": str(today)}
-                    try:
-                        _cfg_save(sb, E.BOND_CONFIRM_KEY, _bond_ok)
-                        _load_market.clear()
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"儲存失敗：{type(e).__name__}: {e}")
-        if _bond_ok:
-            st.dataframe(pd.DataFrame([{"代號": k, "名稱": name_map.get(k, ""), "來源": v.get("source", ""), "備註": v.get("note", ""),
-                                        "確認日": v.get("confirmed_at", "")} for k, v in sorted(_bond_ok.items())]),
-                         width="stretch", hide_index=True)
-            _rm = st.multiselect("取消確認", sorted(_bond_ok), key="etf_bond_rm")
-            if _rm and st.button("取消所選", key="etf_bond_rm_btn"):
-                for k in _rm:
-                    _bond_ok.pop(k, None)
-                _cfg_save(sb, E.BOND_CONFIRM_KEY, _bond_ok)
-                _load_market.clear()
-                st.rerun()
+        if is_admin():
+            # 【P2 逐檔確認】取代原本的全域勾選：每檔附來源才生效
+            st.markdown("**債券 ETF 健保口徑：逐檔確認為海外利息（不計二代健保）**")
+            st.caption("依據：富蘭克林華美投信稱債券型 ETF 配息多數來自海外、不列入補充保費（uanalyze 2025-11-06 轉載），但未逐檔列出。"
+                       "因此只對你逐檔確認、附來源（例如投信公開說明書或基金資訊頁）的債券 ETF 生效；未確認者沿用預設占比（保守計入）。"
+                       "有台帳占比或人工覆寫者不受影響。")
+            _bond_list = sorted(m["symbol"] for m in master if E.etf_kind(m["symbol"], m.get("name") or "") == "bond")
+            with st.form("etf_bond_confirm_form", clear_on_submit=True):
+                bc = st.columns([2, 3, 2])
+                b_sym = bc[0].selectbox("債券 ETF", [s_ for s_ in _bond_list if s_ not in _bond_ok] or ["（皆已確認）"])
+                b_url = bc[1].text_input("來源網址（https）", placeholder="投信公開說明書／基金資訊頁")
+                b_note = bc[2].text_input("備註", placeholder="例：投資美國公債")
+                if st.form_submit_button("確認此檔為海外利息"):
+                    _err = E.validate_bond_confirm(b_sym, E.etf_kind(b_sym, name_map.get(b_sym, "")), b_url, [m["symbol"] for m in master])
+                    if _err:
+                        st.error(_err)
+                    else:
+                        _bond_ok[b_sym] = {"source": b_url.strip(), "note": (b_note or "").strip(), "confirmed_at": str(today)}
+                        try:
+                            _cfg_save(sb, E.BOND_CONFIRM_KEY, _bond_ok)
+                            _load_market.clear()
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"儲存失敗：{type(e).__name__}: {e}")
+            if _bond_ok:
+                st.dataframe(pd.DataFrame([{"代號": k, "名稱": name_map.get(k, ""), "來源": v.get("source", ""), "備註": v.get("note", ""),
+                                            "確認日": v.get("confirmed_at", "")} for k, v in sorted(_bond_ok.items())]),
+                             width="stretch", hide_index=True)
+                _rm = st.multiselect("取消確認", sorted(_bond_ok), key="etf_bond_rm")
+                if _rm and st.button("取消所選", key="etf_bond_rm_btn"):
+                    for k in _rm:
+                        _bond_ok.pop(k, None)
+                    _cfg_save(sb, E.BOND_CONFIRM_KEY, _bond_ok)
+                    _load_market.clear()
+                    st.rerun()
         default_pct = st.slider("預設「股利所得(54C)占比」%", 0, 100, 100, 5, key="etf_default_ratio",
                                 help="二代健保只對配息中的『股利或盈餘所得(54C)』計費；財產交易所得(資本利得)與收益平準金不計。"
                                      "每次配息組成都可能不同，查不到時預設 100%＝保守地全部計費。可在下方逐檔覆寫為投信公告的實際占比。")
         st.caption("本分頁的『實領』只扣補充保費與匯費，未扣綜合所得稅（綜所稅請到「🎯 領息規劃器」依你的稅率試算：合併計稅抵減 8.5% 或分開 28%）。證交稅 ETF 賣出 0.1%、手續費 0.1425% 已計入損益。"
                    "例（今周刊 2026-09-29）：00919 近期 54C=0%（不扣）、00878=9.9%、0056=34.96%，且占比每次配息都可能變。")
-        with st.form("etf_ratio_form", clear_on_submit=True):
-            rc = st.columns([2, 2, 1])
-            r_sym = rc[0].text_input("逐檔覆寫：ETF代號", placeholder="例如 00919")
-            r_pct = rc[1].number_input("54C 占比 %（投信「收益分配組成」公告）", 0.0, 100.0, 0.0, 0.01)
-            r_clear = rc[2].checkbox("清除覆寫")
-            r_ok = st.form_submit_button("儲存占比")
-        if r_ok:
-            r_sym = r_sym.strip().upper()
-            if r_sym not in price_map:
-                st.error(f"{r_sym or '(空白)'} 不在 ETF 清單內。")
-            else:
-                try:
-                    sb.table("etf_master").update({"div_income_ratio": None if r_clear else round(r_pct / 100, 4)}).eq("symbol", r_sym).execute()
-                    # 【2026-10-10】同時確認台帳中該檔最近一次除息的占比（清除＝該次留空，改用上一次）
-                    _ex = E.latest_ex_by_symbol(events).get(r_sym)
-                    if _ex:
-                        _led2 = _cfg_read(sb, "etf_composition_v1", {})
-                        if r_clear:   # 清除＝該次占比留空，規劃器改用上一次有數字的占比
-                            for _rr in _led2.get(r_sym, []):
-                                if _rr.get("ex_date") == _ex["ex_date"]:
-                                    _rr.update({"ratio_54c": None, "status": "confirmed", "source": "清除(留空)"})
-                        else:
-                            _led2 = E.confirm_record(_led2, r_sym, _ex["ex_date"], r_pct / 100, source="人工確認(ETF分頁)")
-                        _cfg_save(sb, "etf_composition_v1", _led2)
-                    _load_market.clear()
-                    st.success("已儲存。")
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"儲存失敗：{type(e).__name__}: {e}")
-        _saved = [(m["symbol"], m.get("name") or "", float(m["div_income_ratio"]) * 100) for m in master
-                  if m.get("div_income_ratio") not in (None, "")]
-        if _saved:
-            st.dataframe(pd.DataFrame(_saved, columns=["代號", "名稱", "54C占比%"]), width="stretch", hide_index=True)
-        st.caption("配息組成沒有免費的結構化資料源，需參考各投信「收益分配」公告（或財經新聞整理）手動填入；沒填的檔案一律用上面的預設占比。")
-        _led = _cfg_read(sb, "etf_composition_v1", {})
-        _pend_recent, _pend_older = pending_ledger_rows(_led, {m["symbol"]: (m.get("name") or "") for m in master}, today)
-        if _pend_recent or _pend_older:
-            st.warning(f"待確認的 54C 占比：近 90 天內 {len(_pend_recent)} 筆、較舊 {len(_pend_older)} 筆"
-                       "（排程偵測到新配息，先沿用上次數字）。請依投信公告在下方覆寫，確認後轉為正式紀錄。")
-            if _pend_recent:
-                st.dataframe(_dash_df(_pend_recent), width="stretch", hide_index=True, height=min(400, 38 + 35 * len(_pend_recent)))
-            if _pend_older:
-                with st.expander(f"較舊的待確認項目（{len(_pend_older)} 筆，除息日超過 90 天；多半已過時，可略過）", expanded=False):
-                    st.dataframe(_dash_df(_pend_older), width="stretch", hide_index=True, height=400)
-        else:
-            st.caption("逐次配息台帳：目前沒有待確認項目。")
-        with st.form("etf_ann_form", clear_on_submit=True):
-            ac = st.columns([2, 2, 2, 2])
-            a_sym = ac[0].text_input("已公告配息：ETF 代號", placeholder="例如 0056", key="etf_ann_sym")
-            a_ex = ac[1].text_input("除息日 YYYY-MM-DD", placeholder="2026-10-22", key="etf_ann_ex")
-            a_cash = ac[2].number_input("每單位配息(元，預估亦可)", 0.0, 100.0, 0.0, 0.01, key="etf_ann_cash")
-            a_pay = ac[3].text_input("發放日 YYYY-MM-DD（可空）", key="etf_ann_pay")
-            a_ok = st.form_submit_button("加入已公告配息")
-        if a_ok:
-            a_sym = a_sym.strip().upper()
-            try:
-                dt.date.fromisoformat(a_ex.strip())
-                if a_pay.strip():
-                    dt.date.fromisoformat(a_pay.strip())
-                if a_sym not in price_map:
-                    st.error(f"{a_sym or '(空白)'} 不在 ETF 清單內。")
-                elif a_cash <= 0:
-                    st.error("每單位配息需大於 0。")
+        if is_admin():
+            with st.form("etf_ratio_form", clear_on_submit=True):
+                rc = st.columns([2, 2, 1])
+                r_sym = rc[0].text_input("逐檔覆寫：ETF代號", placeholder="例如 00919")
+                r_pct = rc[1].number_input("54C 占比 %（投信「收益分配組成」公告）", 0.0, 100.0, 0.0, 0.01)
+                r_clear = rc[2].checkbox("清除覆寫")
+                r_ok = st.form_submit_button("儲存占比")
+            if r_ok:
+                r_sym = r_sym.strip().upper()
+                if r_sym not in price_map:
+                    st.error(f"{r_sym or '(空白)'} 不在 ETF 清單內。")
                 else:
-                    _ann = _cfg_read(sb, "etf_manual_announced_v1", [])
-                    _ann.append({"symbol": a_sym, "ex_date": a_ex.strip(), "cash_per_unit": a_cash,
-                                 "pay_date": a_pay.strip() or None})
-                    _cfg_save(sb, "etf_manual_announced_v1", _ann)
-                    st.success("已加入。下次重新整理即會納入規劃器與持倉的『預估入帳』。")
+                    try:
+                        sb.table("etf_master").update({"div_income_ratio": None if r_clear else round(r_pct / 100, 4)}).eq("symbol", r_sym).execute()
+                        # 【2026-10-10】同時確認台帳中該檔最近一次除息的占比（清除＝該次留空，改用上一次）
+                        _ex = E.latest_ex_by_symbol(events).get(r_sym)
+                        if _ex:
+                            _led2 = _cfg_read(sb, "etf_composition_v1", {})
+                            if r_clear:   # 清除＝該次占比留空，規劃器改用上一次有數字的占比
+                                for _rr in _led2.get(r_sym, []):
+                                    if _rr.get("ex_date") == _ex["ex_date"]:
+                                        _rr.update({"ratio_54c": None, "status": "confirmed", "source": "清除(留空)"})
+                            else:
+                                _led2 = E.confirm_record(_led2, r_sym, _ex["ex_date"], r_pct / 100, source="人工確認(ETF分頁)")
+                            _cfg_save(sb, "etf_composition_v1", _led2)
+                        _load_market.clear()
+                        st.success("已儲存。")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"儲存失敗：{type(e).__name__}: {e}")
+            _saved = [(m["symbol"], m.get("name") or "", float(m["div_income_ratio"]) * 100) for m in master
+                      if m.get("div_income_ratio") not in (None, "")]
+            if _saved:
+                st.dataframe(pd.DataFrame(_saved, columns=["代號", "名稱", "54C占比%"]), width="stretch", hide_index=True)
+            st.caption("配息組成沒有免費的結構化資料源，需參考各投信「收益分配」公告（或財經新聞整理）手動填入；沒填的檔案一律用上面的預設占比。")
+            _led = _cfg_read(sb, "etf_composition_v1", {})
+            _pend_recent, _pend_older = pending_ledger_rows(_led, {m["symbol"]: (m.get("name") or "") for m in master}, today)
+            if _pend_recent or _pend_older:
+                st.warning(f"待確認的 54C 占比：近 90 天內 {len(_pend_recent)} 筆、較舊 {len(_pend_older)} 筆"
+                           "（排程偵測到新配息，先沿用上次數字）。請依投信公告在下方覆寫，確認後轉為正式紀錄。")
+                if _pend_recent:
+                    st.dataframe(_dash_df(_pend_recent), width="stretch", hide_index=True, height=min(400, 38 + 35 * len(_pend_recent)))
+                if _pend_older:
+                    with st.expander(f"較舊的待確認項目（{len(_pend_older)} 筆，除息日超過 90 天；多半已過時，可略過）", expanded=False):
+                        st.dataframe(_dash_df(_pend_older), width="stretch", hide_index=True, height=400)
+            else:
+                st.caption("逐次配息台帳：目前沒有待確認項目。")
+            with st.form("etf_ann_form", clear_on_submit=True):
+                ac = st.columns([2, 2, 2, 2])
+                a_sym = ac[0].text_input("已公告配息：ETF 代號", placeholder="例如 0056", key="etf_ann_sym")
+                a_ex = ac[1].text_input("除息日 YYYY-MM-DD", placeholder="2026-10-22", key="etf_ann_ex")
+                a_cash = ac[2].number_input("每單位配息(元，預估亦可)", 0.0, 100.0, 0.0, 0.01, key="etf_ann_cash")
+                a_pay = ac[3].text_input("發放日 YYYY-MM-DD（可空）", key="etf_ann_pay")
+                a_ok = st.form_submit_button("加入已公告配息")
+            if a_ok:
+                a_sym = a_sym.strip().upper()
+                try:
+                    dt.date.fromisoformat(a_ex.strip())
+                    if a_pay.strip():
+                        dt.date.fromisoformat(a_pay.strip())
+                    if a_sym not in price_map:
+                        st.error(f"{a_sym or '(空白)'} 不在 ETF 清單內。")
+                    elif a_cash <= 0:
+                        st.error("每單位配息需大於 0。")
+                    else:
+                        _ann = _cfg_read(sb, "etf_manual_announced_v1", [])
+                        _ann.append({"symbol": a_sym, "ex_date": a_ex.strip(), "cash_per_unit": a_cash,
+                                     "pay_date": a_pay.strip() or None})
+                        _cfg_save(sb, "etf_manual_announced_v1", _ann)
+                        st.success("已加入。下次重新整理即會納入規劃器與持倉的『預估入帳』。")
+                        st.rerun()
+                except ValueError:
+                    st.error("日期格式需為 YYYY-MM-DD。")
+            _ann_now = _cfg_read(sb, "etf_manual_announced_v1", [])
+            if _ann_now:
+                st.dataframe(pd.DataFrame(_ann_now), width="stretch", hide_index=True)
+                if st.button("清空已公告配息（手動清單）", key="etf_ann_clear"):
+                    _cfg_save(sb, "etf_manual_announced_v1", [])
                     st.rerun()
-            except ValueError:
-                st.error("日期格式需為 YYYY-MM-DD。")
-        _ann_now = _cfg_read(sb, "etf_manual_announced_v1", [])
-        if _ann_now:
-            st.dataframe(pd.DataFrame(_ann_now), width="stretch", hide_index=True)
-            if st.button("清空已公告配息（手動清單）", key="etf_ann_clear"):
-                _cfg_save(sb, "etf_manual_announced_v1", [])
-                st.rerun()
 
     ratios = {m["symbol"]: float(m["div_income_ratio"]) for m in master if m.get("div_income_ratio") not in (None, "")}
     default_ratio = default_pct / 100.0
     # 2026-10-06 改版：6 個分頁精簡為 4 個（規劃器為首頁；持倉＋領息明細合併；一覽＋持股重疊合併）
-    t_plan, t_pos, t_trade, t_more, t_bt = st.tabs(["🎯 領息規劃器", "📦 我的持倉與領息", "📒 買賣紀錄", "🔎 ETF 一覽與持股", "🧪 組合歷史回測"])
+    # 【R73】唯讀沒有任何個人持股：不放「持倉與領息」「買賣紀錄」空分頁
+    if is_admin():
+        t_plan, t_pos, t_trade, t_more, t_bt = st.tabs(["🎯 領息規劃器", "📦 我的持倉與領息", "📒 買賣紀錄", "🔎 ETF 一覽與持股", "🧪 組合歷史回測"])
+    else:
+        t_plan, t_more, t_bt = st.tabs(["🎯 領息規劃器", "🔎 ETF 一覽與持股", "🧪 組合歷史回測"])   # 股債配置在規劃器分頁下方
+        t_pos = t_trade = None
     t_cash, t_scan, t_hold = t_pos, t_more, t_more
     # 【2026-10-13 第6項】組合歷史回測：只讀 etf_price_daily 既有資料，不做未來預估
     with t_bt:
         _render_combo_backtest(sb, master, name_map)
 
-    # ------------------------------------------------------------------ 我的持倉
-    with t_pos:
-        pos = E.position_summary(trades, price_map)
-        held = {s: p for s, p in pos.items() if p["shares"] > 0}
-        cf = E.dividend_cashflows(trades, events, today, apply_nhi, apply_fee, ratios, default_ratio)
-        received = sum(r["net"] for r in cf if r["status"] == "received")
-        if not trades:
-            st.info("還沒有買賣紀錄。到「📒 買賣紀錄」輸入你買的 ETF，這裡就會算出持股、損益與每月/每季可領多少。")
-        else:
-            rows = []
-            for s, p in sorted(pos.items()):
-                if p["shares"] <= 0 and abs(p["realized"]) < 1e-9:
-                    continue
-                rows.append({"代號": s, "名稱": name_map.get(s, ""), "持股": _lots(p["shares"]),
-                             "均價(含費)": round(p["avg_cost"], 3) if p["shares"] > 0 else None,
-                             "現價": p["price"], "成本": round(p["cost_basis"]),
-                             "市值": round(p["market_value"]) if p["market_value"] is not None else None,
-                             "未實現損益": round(p["unrealized"]) if p["unrealized"] is not None else None,
-                             "未實現%": round(p["unrealized_pct"], 2) if p["unrealized_pct"] is not None else None,
-                             "已實現損益": round(p["realized"]),
-                             "累計實領息": round(sum(r["net"] for r in cf if r["symbol"] == s and r["status"] == "received"))})
-            df = pd.DataFrame(rows)
-            tot_cost = sum(p["cost_basis"] for p in held.values())
-            tot_mv = sum((p["market_value"] or 0) for p in held.values())
-            unreal = sum((p["unrealized"] or 0) for p in held.values())
-            realized = sum(p["realized"] for p in pos.values())
-            total_ret = unreal + realized + received
-            m = st.columns(5)
-            m[0].metric("持有成本", _fmt_money(tot_cost))
-            m[1].metric("目前市值", _fmt_money(tot_mv))
-            m[2].metric("價差損益(未實現)", _fmt_money(unreal), f"{(unreal / tot_cost * 100):.2f}%" if tot_cost else None)
-            m[3].metric("累計已入帳股息", _fmt_money(received))
-            m[4].metric("含息總損益", _fmt_money(total_ret),
-                        f"{(total_ret / tot_cost * 100):.2f}%" if tot_cost else None,
-                        help="含息總損益 = 未實現價差 + 已實現價差 + 已入帳股息(扣健保/匯費後)")
-            st.dataframe(df, width="stretch", hide_index=True)
-            if any(p["oversold"] for p in pos.values()):
-                st.warning("有標的賣出股數超過當時持股，已以持股為上限計算——請檢查買賣紀錄。")
-            if any(p["price"] is None for p in held.values()):
-                st.caption("⚠️ 部分持股查無現價（可能是新上市或同步尚未涵蓋），市值/損益僅計入有現價的標的。")
-
-            st.subheader("目前持股「領息」彙總（以近 12 個月實際配息推估）")
-            grp = E.holdings_by_frequency(trades, events, price_map, today)
-            if not grp:
-                st.caption("目前沒有持股。")
-            else:
-                gr = []
-                for fq, g in grp.items():
-                    gr.append({"類型": E.FREQ_LABEL.get(fq, fq), "檔數": g["count"], "市值": round(g["market_value"]),
-                               "預估年領(稅前)": round(g["annual"]), "平均每月": round(g["monthly_avg"]),
-                               "每次約領": round(g["per_payment"]), "年領/成本%": round(g["yield_pct_on_cost"], 2)
-                               if g["yield_pct_on_cost"] is not None else None})
-                st.dataframe(pd.DataFrame(gr), width="stretch", hide_index=True)
-                monthly = sum(g["monthly_avg"] for fq, g in grp.items() if fq == "monthly")
-                quarter = sum(g["per_payment"] for fq, g in grp.items() if fq == "quarterly")
-                st.info(f"月配類：平均每月約領 **{monthly:,.0f}** 元；季配類：每季約領 **{quarter:,.0f}** 元"
-                        f"（全部持股合計平均每月約 **{sum(g['monthly_avg'] for g in grp.values()):,.0f}** 元，稅前）。")
-
-    # ------------------------------------------------------------------ 領息明細
-    with t_cash:
-        st.divider()
-        st.header("💵 領息明細與未來預估")
-        if not trades:
-            st.info("先到「📒 買賣紀錄」輸入持股。")
-        else:
+    if t_pos is not None:
+        # ------------------------------------------------------------------ 我的持倉
+        with t_pos:
+            pos = E.position_summary(trades, price_map)
+            held = {s: p for s, p in pos.items() if p["shares"] > 0}
             cf = E.dividend_cashflows(trades, events, today, apply_nhi, apply_fee, ratios, default_ratio)
-            pj = E.project_income(trades, events, today, apply_nhi, apply_fee, months=12, ratios=ratios, default_ratio=default_ratio)
-            st.subheader("未來 12 個月入帳預估（實領）")
-            st.caption("「已公告」＝資料源已有除息日的實際配息；「推估」＝以各檔去年同期配息套用你目前股數，僅供參考。")
-            if pj:
-                b_ann = E.monthly_buckets([r for r in pj if r["kind"] == "announced"])
-                b_prj = E.monthly_buckets([r for r in pj if r["kind"] == "projected"])
-                months = sorted(set(b_ann) | set(b_prj))
-                chart = pd.DataFrame({"已公告": [b_ann.get(m, 0) for m in months],
-                                      "推估": [b_prj.get(m, 0) for m in months]}, index=months)
-                st.bar_chart(chart)
-                tot = sum(r["net"] for r in pj)
-                st.metric("未來12個月預估實領合計", _fmt_money(tot), f"平均每月 {tot / 12:,.0f}")
+            received = sum(r["net"] for r in cf if r["status"] == "received")
+            if not trades:
+                st.info("還沒有買賣紀錄。到「📒 買賣紀錄」輸入你買的 ETF，這裡就會算出持股、損益與每月/每季可領多少。")
             else:
-                st.caption("沒有可預估的未來配息（可能持股的 ETF 尚無配息資料）。")
-            st.subheader("配息入帳明細（含已領與待發）")
-            if cf:
-                lab = {"received": "✅ 已入帳", "pending": "⏳ 已除息待發放", "upcoming": "📅 已公告尚未除息"}
-                df = pd.DataFrame([{"狀態": lab[r["status"]], "代號": r["symbol"], "名稱": name_map.get(r["symbol"], ""),
-                                    "除息日": r["ex_date"], "發放日": f"{r['pay_date']}{'(估)' if r['pay_estimated'] else ''}",
-                                    "當時持股": _lots(r["shares"]), "每單位": r["cash_per_unit"], "稅前": r["gross"],
-                                    "健保": r["nhi"], "匯費": r["fee"], "實領": r["net"]} for r in reversed(cf)])
+                rows = []
+                for s, p in sorted(pos.items()):
+                    if p["shares"] <= 0 and abs(p["realized"]) < 1e-9:
+                        continue
+                    rows.append({"代號": s, "名稱": name_map.get(s, ""), "持股": _lots(p["shares"]),
+                                 "均價(含費)": round(p["avg_cost"], 3) if p["shares"] > 0 else None,
+                                 "現價": p["price"], "成本": round(p["cost_basis"]),
+                                 "市值": round(p["market_value"]) if p["market_value"] is not None else None,
+                                 "未實現損益": round(p["unrealized"]) if p["unrealized"] is not None else None,
+                                 "未實現%": round(p["unrealized_pct"], 2) if p["unrealized_pct"] is not None else None,
+                                 "已實現損益": round(p["realized"]),
+                                 "累計實領息": round(sum(r["net"] for r in cf if r["symbol"] == s and r["status"] == "received"))})
+                df = pd.DataFrame(rows)
+                tot_cost = sum(p["cost_basis"] for p in held.values())
+                tot_mv = sum((p["market_value"] or 0) for p in held.values())
+                unreal = sum((p["unrealized"] or 0) for p in held.values())
+                realized = sum(p["realized"] for p in pos.values())
+                total_ret = unreal + realized + received
+                m = st.columns(5)
+                m[0].metric("持有成本", _fmt_money(tot_cost))
+                m[1].metric("目前市值", _fmt_money(tot_mv))
+                m[2].metric("價差損益(未實現)", _fmt_money(unreal), f"{(unreal / tot_cost * 100):.2f}%" if tot_cost else None)
+                m[3].metric("累計已入帳股息", _fmt_money(received))
+                m[4].metric("含息總損益", _fmt_money(total_ret),
+                            f"{(total_ret / tot_cost * 100):.2f}%" if tot_cost else None,
+                            help="含息總損益 = 未實現價差 + 已實現價差 + 已入帳股息(扣健保/匯費後)")
                 st.dataframe(df, width="stretch", hide_index=True)
-                st.caption("領息資格：除息日「前一個營業日收盤」仍持有才有；除息日當天或之後才買不算。")
+                if any(p["oversold"] for p in pos.values()):
+                    st.warning("有標的賣出股數超過當時持股，已以持股為上限計算——請檢查買賣紀錄。")
+                if any(p["price"] is None for p in held.values()):
+                    st.caption("⚠️ 部分持股查無現價（可能是新上市或同步尚未涵蓋），市值/損益僅計入有現價的標的。")
+
+                st.subheader("目前持股「領息」彙總（以近 12 個月實際配息推估）")
+                grp = E.holdings_by_frequency(trades, events, price_map, today)
+                if not grp:
+                    st.caption("目前沒有持股。")
+                else:
+                    gr = []
+                    for fq, g in grp.items():
+                        gr.append({"類型": E.FREQ_LABEL.get(fq, fq), "檔數": g["count"], "市值": round(g["market_value"]),
+                                   "預估年領(稅前)": round(g["annual"]), "平均每月": round(g["monthly_avg"]),
+                                   "每次約領": round(g["per_payment"]), "年領/成本%": round(g["yield_pct_on_cost"], 2)
+                                   if g["yield_pct_on_cost"] is not None else None})
+                    st.dataframe(pd.DataFrame(gr), width="stretch", hide_index=True)
+                    monthly = sum(g["monthly_avg"] for fq, g in grp.items() if fq == "monthly")
+                    quarter = sum(g["per_payment"] for fq, g in grp.items() if fq == "quarterly")
+                    st.info(f"月配類：平均每月約領 **{monthly:,.0f}** 元；季配類：每季約領 **{quarter:,.0f}** 元"
+                            f"（全部持股合計平均每月約 **{sum(g['monthly_avg'] for g in grp.values()):,.0f}** 元，稅前）。")
+
+        # ------------------------------------------------------------------ 領息明細
+        with t_cash:
+            st.divider()
+            st.header("💵 領息明細與未來預估")
+            if not trades:
+                st.info("先到「📒 買賣紀錄」輸入持股。")
             else:
-                st.caption("持股期間內尚無配息事件。")
+                cf = E.dividend_cashflows(trades, events, today, apply_nhi, apply_fee, ratios, default_ratio)
+                pj = E.project_income(trades, events, today, apply_nhi, apply_fee, months=12, ratios=ratios, default_ratio=default_ratio)
+                st.subheader("未來 12 個月入帳預估（實領）")
+                st.caption("「已公告」＝資料源已有除息日的實際配息；「推估」＝以各檔去年同期配息套用你目前股數，僅供參考。")
+                if pj:
+                    b_ann = E.monthly_buckets([r for r in pj if r["kind"] == "announced"])
+                    b_prj = E.monthly_buckets([r for r in pj if r["kind"] == "projected"])
+                    months = sorted(set(b_ann) | set(b_prj))
+                    chart = pd.DataFrame({"已公告": [b_ann.get(m, 0) for m in months],
+                                          "推估": [b_prj.get(m, 0) for m in months]}, index=months)
+                    st.bar_chart(chart)
+                    tot = sum(r["net"] for r in pj)
+                    st.metric("未來12個月預估實領合計", _fmt_money(tot), f"平均每月 {tot / 12:,.0f}")
+                else:
+                    st.caption("沒有可預估的未來配息（可能持股的 ETF 尚無配息資料）。")
+                st.subheader("配息入帳明細（含已領與待發）")
+                if cf:
+                    lab = {"received": "✅ 已入帳", "pending": "⏳ 已除息待發放", "upcoming": "📅 已公告尚未除息"}
+                    df = pd.DataFrame([{"狀態": lab[r["status"]], "代號": r["symbol"], "名稱": name_map.get(r["symbol"], ""),
+                                        "除息日": r["ex_date"], "發放日": f"{r['pay_date']}{'(估)' if r['pay_estimated'] else ''}",
+                                        "當時持股": _lots(r["shares"]), "每單位": r["cash_per_unit"], "稅前": r["gross"],
+                                        "健保": r["nhi"], "匯費": r["fee"], "實領": r["net"]} for r in reversed(cf)])
+                    st.dataframe(df, width="stretch", hide_index=True)
+                    st.caption("領息資格：除息日「前一個營業日收盤」仍持有才有；除息日當天或之後才買不算。")
+                else:
+                    st.caption("持股期間內尚無配息事件。")
 
     # ------------------------------------------------------------------ 規劃器（見 _render_planner）
     with t_plan:
@@ -1080,52 +1115,53 @@ def render_etf_tab(sb):
         st.divider()
         _render_portfolio(master, events, sb)
 
-    # ------------------------------------------------------------------ 買賣紀錄
-    with t_trade:
-        st.subheader("新增交易")
-        syms = sorted(price_map.keys())
-        with st.form("etf_trade_form", clear_on_submit=True):
-            c = st.columns(5)
-            sym = c[0].text_input("ETF代號", placeholder="例如 00878")
-            d = c[1].date_input("成交日", value=today, max_value=today)
-            side = c[2].selectbox("買/賣", ["buy", "sell"], format_func=lambda x: "買進" if x == "buy" else "賣出")
-            unit = c[3].selectbox("單位", ["張", "股"])
-            qty = c[4].number_input("數量", min_value=0.0, value=1.0, step=1.0)
-            c2 = st.columns(3)
-            price = c2[0].number_input("成交價", min_value=0.0, value=0.0, step=0.01, format="%.2f")
-            fee = c2[1].number_input("手續費(0=自動以0.1425%估)", min_value=0.0, value=0.0, step=1.0)
-            note = c2[2].text_input("備註(選填)")
-            ok = st.form_submit_button("➕ 新增")
-        if ok:
-            sym = sym.strip().upper()
-            shares = qty * (E.LOT if unit == "張" else 1)
-            if not sym or price <= 0 or shares <= 0:
-                st.error("請填代號、成交價與數量。")
-            elif syms and sym not in price_map:
-                st.error(f"{sym} 不在 ETF 清單內（只收台股 ETF）。")
+    if t_trade is not None:
+        # ------------------------------------------------------------------ 買賣紀錄
+        with t_trade:
+            st.subheader("新增交易")
+            syms = sorted(price_map.keys())
+            with st.form("etf_trade_form", clear_on_submit=True):
+                c = st.columns(5)
+                sym = c[0].text_input("ETF代號", placeholder="例如 00878")
+                d = c[1].date_input("成交日", value=today, max_value=today)
+                side = c[2].selectbox("買/賣", ["buy", "sell"], format_func=lambda x: "買進" if x == "buy" else "賣出")
+                unit = c[3].selectbox("單位", ["張", "股"])
+                qty = c[4].number_input("數量", min_value=0.0, value=1.0, step=1.0)
+                c2 = st.columns(3)
+                price = c2[0].number_input("成交價", min_value=0.0, value=0.0, step=0.01, format="%.2f")
+                fee = c2[1].number_input("手續費(0=自動以0.1425%估)", min_value=0.0, value=0.0, step=1.0)
+                note = c2[2].text_input("備註(選填)")
+                ok = st.form_submit_button("➕ 新增")
+            if ok:
+                sym = sym.strip().upper()
+                shares = qty * (E.LOT if unit == "張" else 1)
+                if not sym or price <= 0 or shares <= 0:
+                    st.error("請填代號、成交價與數量。")
+                elif syms and sym not in price_map:
+                    st.error(f"{sym} 不在 ETF 清單內（只收台股 ETF）。")
+                else:
+                    try:
+                        sb.table("etf_trades").insert({"symbol": sym, "trade_date": d.isoformat(), "side": side,
+                                                       "shares": shares, "price": price, "fee": fee,
+                                                       "note": note or None}).execute()
+                        st.success("已新增。")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"寫入失敗：{type(e).__name__}: {e}")
+            st.subheader("紀錄")
+            if trades:
+                df = pd.DataFrame(trades)[["id", "trade_date", "symbol", "side", "shares", "price", "fee", "note"]]
+                df["side"] = df["side"].map({"buy": "買進", "sell": "賣出"})
+                st.dataframe(df.iloc[::-1], width="stretch", hide_index=True)
+                did = st.selectbox("刪除一筆(輸入 id)", [None] + [t["id"] for t in reversed(trades)], key="etf_del_id")
+                if did is not None and st.button("🗑️ 刪除這筆", key="etf_del_btn"):
+                    try:
+                        sb.table("etf_trades").delete().eq("id", did).execute()
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"刪除失敗：{type(e).__name__}: {e}")
             else:
-                try:
-                    sb.table("etf_trades").insert({"symbol": sym, "trade_date": d.isoformat(), "side": side,
-                                                   "shares": shares, "price": price, "fee": fee,
-                                                   "note": note or None}).execute()
-                    st.success("已新增。")
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"寫入失敗：{type(e).__name__}: {e}")
-        st.subheader("紀錄")
-        if trades:
-            df = pd.DataFrame(trades)[["id", "trade_date", "symbol", "side", "shares", "price", "fee", "note"]]
-            df["side"] = df["side"].map({"buy": "買進", "sell": "賣出"})
-            st.dataframe(df.iloc[::-1], width="stretch", hide_index=True)
-            did = st.selectbox("刪除一筆(輸入 id)", [None] + [t["id"] for t in reversed(trades)], key="etf_del_id")
-            if did is not None and st.button("🗑️ 刪除這筆", key="etf_del_btn"):
-                try:
-                    sb.table("etf_trades").delete().eq("id", did).execute()
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"刪除失敗：{type(e).__name__}: {e}")
-        else:
-            st.caption("尚無紀錄。")
+                st.caption("尚無紀錄。")
 
     # ------------------------------------------------------------------ ETF 一覽
     with t_scan:

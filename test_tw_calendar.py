@@ -49,5 +49,10 @@ check("列數 27", n == 27, n)
 c27, n27 = C.parse_closed(rows, 2027)
 check("API 沒有該年度 → 列數 0（呼叫端退回內建）", c27 == set() and n27 == 0)
 
+# 2027 實際回應：2/1 是「最後交易日」，說明文字提到之後兩天無交易 → 2/1 本身仍是交易日
+r27 = [{"Name": "農曆春節前最後交易日", "Date": "1160201", "Description": "農曆春節前最後交易。<br>2月2日及2月3日市場無交易，僅辦理結算交割作業。<br>"},
+       {"Name": "市場無交易，僅辦理結算交割作業。", "Date": "1160202", "Description": ""}]
+check("最後交易日的說明提到無交易，不可把當天算休市", C.parse_closed(r27, 2027)[0] == {"2027-02-02"}, C.parse_closed(r27, 2027)[0])
+
 print("\n全部通過" if not FAIL else f"\n失敗 {FAIL}")
 raise SystemExit(1 if FAIL else 0)

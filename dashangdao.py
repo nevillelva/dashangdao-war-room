@@ -93,7 +93,7 @@ from warroom_core import (
     DEF_LINE_ATR_MULT, DEF_LINE_ATR_MULT_TIGHTENED, COMMON_BROKER_BRANCHES,
     DAY_TRADER_BROKERS, check_day_trader_alert, get_dynamic_day_trader_brokers,
     # 【R98續110新增】P2-2最大拉回計算精確化用
-    compute_true_mdd_from_snapshots, is_instant_exit_artifact,
+    compute_true_mdd_from_snapshots,
     compute_day_trader_ratio_from_broker_flows, compute_buyer_seller_branch_diff_proxy,
     fetch_finnhub_quote,
     compute_financial_risk_score, compute_valuation_models, compute_valuation_river,
@@ -178,7 +178,7 @@ from dashangdao_helpers import (
     _fmt_pullback_health, _fmt_rebound_health, _fmt_trend_regime_tag,
     _fmt_order_book_pressure, _fmt_today_liquidity, _fmt_day_trader_and_margin, _fmt_official_open_data,
     _fmt_vwap_position, _fmt_daytrade_verdict_banner, _fmt_broker_style_block, _fmt_events_block, broker_style_short_text, _fmt_main_force_cost, _fmt_vwap,
-    _pick_col, _detect_mops_industry, build_backtest_advice, assess_filter_stability,
+    _pick_col, t86_net_columns, _detect_mops_industry, build_backtest_advice, assess_filter_stability,
     # 【R98續110第二輪，這批因為第一輪已解決部分依賴而變得可搬】
     _classify_dividend_date, _clean_symbol_keyed_dict, _fmt_daytrade_summary,
     _format_live_date_human, get_intraday_projection, summarize_calibration_by_broker, BlockTimer,
@@ -265,6 +265,7 @@ print(f"🔁 [SCRIPT執行 #{st.session_state['_script_run_counter']}] "
 
 
 import warroom_core as _wc
+import ledger_stats as _ls   # 模擬倉單一統計口徑（純函式）
 
 # 【R60新增】版本相容性檢查——這個bug已真實發生兩次(ImportError跟
 # determine_signal()缺參數TypeError，且都被ThreadPoolExecutor的except
@@ -3310,6 +3311,17 @@ def render_stock_card_ui(c, is_portfolio=False, profit=0, roi=0, ent_p=0):
 # ==============================================================================
 # 八、 SQLite 雙軌籌碼寫入管線
 # ==============================================================================
+@st.cache_data(ttl=3600, show_spinner=False)
+def _mops_season_counts(_conn, role):
+    """【R71】各季檔數 {(民國年, 季): 檔數}，1 小時快取、上傳後清除。原本放在收合的側欄面板裡直接整表讀
+    （約 5.6 萬列＝57 次連續查詢），收合的面板程式照跑，等於管理者每次整頁重跑都付一次。"""
+    counts = {}
+    for r in _wc.sb_fetch_all(lambda: _conn.table("mops_financial_snapshot").select("year_roc,season").order("id")):
+        k = (r.get('year_roc'), r.get('season'))
+        counts[k] = counts.get(k, 0) + 1
+    return counts
+
+
 def process_mops_csv(uploaded_files):
     """
     【R98續33新增，總指揮官方向：MOPS財報自助上傳】跟process_twse_csv()
@@ -3423,6 +3435,7 @@ def process_mops_csv(uploaded_files):
         for e in write_errors:
             st.warning(f"⚠️ {e}")
     if total_rows > 0:
+        _mops_season_counts.clear()   # 剛寫入，季度統計要重算
         # 【R98續34修復，總指揮官反映「上傳完不知道存到哪一季」】原本
         # 只顯示筆數+成功，沒有明確講是哪一年哪一季——這裡從實際寫入的
         # 資料算出真正涵蓋的季度(可能不只一季，理論上一次可以混合上傳
@@ -3455,11 +3468,8 @@ def process_twse_csv(uploaded_files):
             df = pd.read_csv(io.StringIO(decoded_content), skiprows=1, thousands=',')
             cols = list(df.columns)
 
-            # 【修復】原本 d_col 用 ('自營商','自行買賣') 比對，會先命中「自營商買進股數(自行買賣)」而非買賣超欄
             code_col = _pick_col(cols, ['代號'])
-            f_col = _pick_col(cols, ['外陸資', '買賣超']) or _pick_col(cols, ['外資', '買賣超'], ['自營'])
-            t_col = _pick_col(cols, ['投信', '買賣超'])
-            d_col = _pick_col(cols, ['自營商', '買賣超'], ['自行買賣', '避險']) or _pick_col(cols, ['自營商', '買賣超'])
+            f_col, t_col, d_col = t86_net_columns(cols)
 
             if not code_col or not f_col:
                 st.warning(f"⚠️ 欄位辨識失敗，跳過此檔（可辨識欄位：{cols[:6]}…）")
@@ -3884,6 +3894,7 @@ try:
 except Exception as _e:
     print(f"[浮動說明] JS 安裝失敗（只剩 CSS 備援）：{type(_e).__name__}")
 
+import ui_hub as _uh
 with st.sidebar:
     st.markdown("<h2 style='color:#f1c40f; text-align:center;'>⚙️ 戰略控制台</h2>", unsafe_allow_html=True)
     # 【2026-10-12｜FinMind 使用條款要求標示來源 https://finmind.github.io/llms.txt 、https://finmind.github.io/Disclaimer/】
@@ -3912,11 +3923,12 @@ with st.sidebar:
     st.markdown("---")
     nav_section = st.radio(
         "📍 主畫面顯示",
-        ["🔴 盤中作戰", "📊 策略回測", "📖 情報覆盤", "💰 ETF月配", "📰 早盤情報"],
+        _uh.nav_options(["🔴 盤中作戰", "📊 策略回測", "📖 情報覆盤", "💰 ETF月配", "📰 早盤情報"], is_admin()),
         key="main_nav_section",
         help="只渲染選中的分類，其他分類的查詢/運算完全不執行，"
-             "切換分類不會影響雷達/持倉/設定等已儲存的資料。")
+             + ("切換分類不會影響雷達/持倉/設定等已儲存的資料。" if is_admin() else "切換分類不影響觀察清單。"))
     nav_section = nav_section[2:]   # 去掉前面的emoji，跟下面各區塊的if判斷字串一致
+    nav_section = _uh.enter(nav_section, is_admin())   # 【R71】整合入口（預設關閉，原樣返回）
     st.markdown("---")
 
     # 【R96架構調整，見開發歷程.md】拿掉全域「波段/當沖模式」切換，改用
@@ -4342,53 +4354,54 @@ with st.sidebar:
                                + ("..." if len(_fail) > 8 else ""), icon="⚠️")
                 st.rerun()
 
+    if "div_yield_min_loaded" not in st.session_state:
+        try:
+            DEFAULT_THRESHOLDS['div_yield_min'] = float(sb_get_config("div_yield_min", "4.5") or 4.5)
+        except Exception:  # noqa: BLE001
+            pass
+        st.session_state["div_yield_min_loaded"] = True
     # 【R88新增】門檻參數調整面板——透過get_threshold()統一讀取函式，
     # 直接影響calc_disposal_risk_proxy/is_volume_dump/查1/9/10濾網比對，
     # 調了馬上生效不用重啟app。
-    with st.expander("🎛️ 門檻參數調整（影響查1/9/10濾網、爆量/處置風險判斷）", expanded=False):
-        st.caption("這裡調整的數字會立即影響戰卡評分跟濾網比對邏輯——調整前建議先去"
-                  "「📊門檻校準結果」分頁看過敏感度曲線，選落在「高原區」的值，"
-                  "不要只挑單一次掃描表現最好但可能是孤峰的數字。")
-        _th_col1, _th_col2 = st.columns(2)
-        _new_vol_low = _th_col1.number_input(
-            "量縮沉澱門檻（查10用，預設0.6）", min_value=0.1, max_value=1.0,
-            value=float(get_threshold('vol_ratio_low')), step=0.05, key="threshold_override_vol_ratio_low")
-        _new_vol_surge = _th_col2.number_input(
-            "爆量門檻（查1/9用，預設2.0）", min_value=1.0, max_value=5.0,
-            value=float(get_threshold('vol_ratio_surge')), step=0.1, key="threshold_override_vol_ratio_surge")
-        _th_col3, _th_col4 = st.columns(2)
-        _new_gain_watch = _th_col3.number_input(
-            "六日累計漲跌｜watch門檻（預設20）", min_value=5, max_value=50,
-            value=int(get_threshold('six_day_gain_watch')), step=1, key="threshold_override_six_day_gain_watch")
-        _new_gain_high = _th_col4.number_input(
-            "六日累計漲跌｜high門檻（預設32）", min_value=10, max_value=80,
-            value=int(get_threshold('six_day_gain_high')), step=1, key="threshold_override_six_day_gain_high")
-        if "div_yield_min_loaded" not in st.session_state:
-            try:
-                DEFAULT_THRESHOLDS['div_yield_min'] = float(sb_get_config("div_yield_min", "4.5") or 4.5)
-            except Exception:  # noqa: BLE001
-                pass
-            st.session_state["div_yield_min_loaded"] = True
-        # 【2026-10-17 老闆指示】查11 殖利率下限自己設定；按「儲存」寫進 system_config，夜間排程掃描也用同一個值
-        _th_col5, _th_col6 = st.columns([2, 1])
-        _new_dy = _th_col5.number_input(
-            "查11 殖利率下限 %（預設4.5）", min_value=0.5, max_value=15.0,
-            value=float(get_threshold('div_yield_min')), step=0.5, key="threshold_override_div_yield_min")
-        if _th_col6.button("💾 儲存查11門檻", key="save_div_yield_min", width="stretch"):
-            if sb_set_config("div_yield_min", _new_dy, "查11 殖利率下限（%），網頁與夜間排程共用"):
-                DEFAULT_THRESHOLDS['div_yield_min'] = float(_new_dy)
-                st.toast(f"已儲存：查11 殖利率 ≥ {_new_dy:g}%（排程下一次掃描起套用）", icon="✅")
-            else:
-                st.error("儲存失敗（資料庫連線問題），這次只在本頁生效。")
-        if st.button("↩️ 全部還原成預設值", key="threshold_reset_btn", width="stretch"):
-            for _k in DEFAULT_THRESHOLDS:
-                st.session_state.pop(f'threshold_override_{_k}', None)
-            st.toast("已還原成預設值。", icon="✅")
-            st.rerun()
-        st.caption("這些調整存在瀏覽器session裡，重新整理頁面或關掉分頁就會消失、"
-                  "回到預設值——如果測出一組更好的門檻、想長期採用，要回頭跟我說，"
-                  "由我把數字改進程式碼裡的DEFAULT_THRESHOLDS常數，這樣才會變成"
-                  "永久生效、對所有人都適用的新預設值。")
+    if is_admin():   # 【R73】內部策略設定只給管理者
+        with st.expander("🎛️ 門檻參數調整（影響查1/9/10濾網、爆量/處置風險判斷）", expanded=False):
+            st.caption("這裡調整的數字會立即影響戰卡評分跟濾網比對邏輯——調整前建議先去"
+                      "「📊門檻校準結果」分頁看過敏感度曲線，選落在「高原區」的值，"
+                      "不要只挑單一次掃描表現最好但可能是孤峰的數字。")
+            _th_col1, _th_col2 = st.columns(2)
+            _new_vol_low = _th_col1.number_input(
+                "量縮沉澱門檻（查10用，預設0.6）", min_value=0.1, max_value=1.0,
+                value=float(get_threshold('vol_ratio_low')), step=0.05, key="threshold_override_vol_ratio_low")
+            _new_vol_surge = _th_col2.number_input(
+                "爆量門檻（查1/9用，預設2.0）", min_value=1.0, max_value=5.0,
+                value=float(get_threshold('vol_ratio_surge')), step=0.1, key="threshold_override_vol_ratio_surge")
+            _th_col3, _th_col4 = st.columns(2)
+            _new_gain_watch = _th_col3.number_input(
+                "六日累計漲跌｜watch門檻（預設20）", min_value=5, max_value=50,
+                value=int(get_threshold('six_day_gain_watch')), step=1, key="threshold_override_six_day_gain_watch")
+            _new_gain_high = _th_col4.number_input(
+                "六日累計漲跌｜high門檻（預設32）", min_value=10, max_value=80,
+                value=int(get_threshold('six_day_gain_high')), step=1, key="threshold_override_six_day_gain_high")
+            # 【2026-10-17 老闆指示】查11 殖利率下限自己設定；按「儲存」寫進 system_config，夜間排程掃描也用同一個值
+            _th_col5, _th_col6 = st.columns([2, 1])
+            _new_dy = _th_col5.number_input(
+                "查11 殖利率下限 %（預設4.5）", min_value=0.5, max_value=15.0,
+                value=float(get_threshold('div_yield_min')), step=0.5, key="threshold_override_div_yield_min")
+            if _th_col6.button("💾 儲存查11門檻", key="save_div_yield_min", width="stretch"):
+                if sb_set_config("div_yield_min", _new_dy, "查11 殖利率下限（%），網頁與夜間排程共用"):
+                    DEFAULT_THRESHOLDS['div_yield_min'] = float(_new_dy)
+                    st.toast(f"已儲存：查11 殖利率 ≥ {_new_dy:g}%（排程下一次掃描起套用）", icon="✅")
+                else:
+                    st.error("儲存失敗（資料庫連線問題），這次只在本頁生效。")
+            if st.button("↩️ 全部還原成預設值", key="threshold_reset_btn", width="stretch"):
+                for _k in DEFAULT_THRESHOLDS:
+                    st.session_state.pop(f'threshold_override_{_k}', None)
+                st.toast("已還原成預設值。", icon="✅")
+                st.rerun()
+            st.caption("這些調整存在瀏覽器session裡，重新整理頁面或關掉分頁就會消失、"
+                      "回到預設值——如果測出一組更好的門檻、想長期採用，要回頭跟我說，"
+                      "由我把數字改進程式碼裡的DEFAULT_THRESHOLDS常數，這樣才會變成"
+                      "永久生效、對所有人都適用的新預設值。")
 
     if is_admin():   # 【R65】內部運維只給管理者
         with st.expander("🩺 資料源健康度檢查", expanded=False):
@@ -4635,7 +4648,7 @@ with st.sidebar:
             st.session_state.trigger_scan = True
 
     with st.expander("📖 統籌戰術解密說明書", expanded=False):
-        st.markdown("""<div style="font-size:13px; color:#ffffff; background:#1e1e24; padding:15px; border-radius:8px;">
+        _guide_flow = ("""<div style="font-size:13px; color:#ffffff; background:#1e1e24; padding:15px; border-radius:8px;">
         <b style='color:#f1c40f;'>🎯 建議每日操作流程（提升勝率的搭配順序）</b><br><br>
         <b style='color:#00d2ff;'>①開盤前（8:55前）</b>：先看最上方「隔夜總經」HUD，確認開盤前閘門是否顯示暫緩。
         隔夜劇變時，當天寧可保守，不強求進場。<br>
@@ -4649,7 +4662,10 @@ with st.sidebar:
         <b style='color:#00d2ff;'>⑤持倉管理</b>：進場後移到持倉模擬倉，防守線／短線停利點會持續更新，跌破防守線是
         結構破壞的訊號。<br>
         <b style='color:#00d2ff;'>⑥每週回顧</b>：看「手動 vs 系統查詢 勝率PK」跟「系統自主選股（做多vs做空）」，
-        比較這陣子是你的直覺準、還是系統的量化濾網準，用來校準自己該多信哪一邊。</div>""", unsafe_allow_html=True)
+        比較這陣子是你的直覺準、還是系統的量化濾網準，用來校準自己該多信哪一邊。</div>""")
+        if not is_admin():   # 【R73】持倉管理、勝率PK 是管理者功能
+            _guide_flow = _guide_flow.split("<b style='color:#00d2ff;'>⑤")[0] + "</div>"
+        st.markdown(_guide_flow, unsafe_allow_html=True)
 
         st.markdown("""<div style="font-size:13px; color:#ffffff; background:#1e1e24; padding:15px; border-radius:8px; margin-top:10px;">
         <b style='color:#f1c40f;'>🛡️ V160 戰情室濾網大公開</b><br>
@@ -4668,16 +4684,17 @@ with st.sidebar:
         <b style='color:#f1c40f;'>查13+.</b> 情報雷達：只掃該來源綁定過的標的<br>
         <b style='color:#f1c40f;'>黃金交叉.</b> 同時被 2 個以上情報來源提及</div>""", unsafe_allow_html=True)
 
-        st.markdown("""<div style="font-size:13px; color:#ffffff; background:#1e1e24; padding:15px; border-radius:8px; margin-top:10px;">
-        <b style='color:#f1c40f;'>🧪 三個驗證工具，各自該用在什麼時候</b><br><br>
-        <b style='color:#00d2ff;'>訊號命中率回測實驗室</b>：驗證「技術面訊號本身」準不準——某檔股票過去出現
-        這個訊號時，後續3/10日漲跌如何。適合用在：你想加一檔股票進雷達前，先確認這檔股票的訊號歷史上靠不靠譜。<br>
-        <b style='color:#00d2ff;'>情報來源準確度</b>：驗證「消息來源」準不準——股癌/法說會/券商報告這些來源，
-        過去報過的股票後續表現如何。適合用在：你手上有多個情報來源，想知道該優先信哪個。<br>
-        <b style='color:#00d2ff;'>手動vs系統勝率PK</b>：驗證「選股方式」準不準——你自己手動挑的 vs 系統演算法篩的，
-        誰的歷史報酬比較好。適合用在：定期（建議每週）檢視，決定這陣子該多聽自己的判斷還是多信系統。<br><br>
-        三者是不同層次：訊號驗證「這檔股票該不該信」、來源驗證「這則消息該不該信」、PK驗證「這個選股方法該不該信」，
-        建議都用，各司其職，不是互相替代。</div>""", unsafe_allow_html=True)
+        if is_admin():   # 【R73】三個工具中有兩個是管理者面板
+            st.markdown("""<div style="font-size:13px; color:#ffffff; background:#1e1e24; padding:15px; border-radius:8px; margin-top:10px;">
+            <b style='color:#f1c40f;'>🧪 三個驗證工具，各自該用在什麼時候</b><br><br>
+            <b style='color:#00d2ff;'>訊號命中率回測實驗室</b>：驗證「技術面訊號本身」準不準——某檔股票過去出現
+            這個訊號時，後續3/10日漲跌如何。適合用在：你想加一檔股票進雷達前，先確認這檔股票的訊號歷史上靠不靠譜。<br>
+            <b style='color:#00d2ff;'>情報來源準確度</b>：驗證「消息來源」準不準——股癌/法說會/券商報告這些來源，
+            過去報過的股票後續表現如何。適合用在：你手上有多個情報來源，想知道該優先信哪個。<br>
+            <b style='color:#00d2ff;'>手動vs系統勝率PK</b>：驗證「選股方式」準不準——你自己手動挑的 vs 系統演算法篩的，
+            誰的歷史報酬比較好。適合用在：定期（建議每週）檢視，決定這陣子該多聽自己的判斷還是多信系統。<br><br>
+            三者是不同層次：訊號驗證「這檔股票該不該信」、來源驗證「這則消息該不該信」、PK驗證「這個選股方法該不該信」，
+            建議都用，各司其職，不是互相替代。</div>""", unsafe_allow_html=True)
 
     st.divider()
     if is_admin():   # 【R65】連線狀態與模型偵測屬運維資訊
@@ -4869,16 +4886,12 @@ with st.sidebar:
                 st.caption("Supabase未連線，無法查詢。")
             else:
                 try:
-                    _mops_all_rows = _sb_fetch_all("mops_financial_snapshot")
-                    if not _mops_all_rows:
+                    _mops_counts = _mops_season_counts(SUPABASE_CONN, is_admin())
+                    if not _mops_counts:
                         st.caption("目前資料庫裡還沒有任何MOPS財報資料。")
                     else:
                         _season_names2 = {1: '第一季', 2: '第二季', 3: '第三季', 4: '第四季'}
-                        _mops_season_counts = {}
-                        for _r in _mops_all_rows:
-                            _key = (_r.get('year_roc'), _r.get('season'))
-                            _mops_season_counts[_key] = _mops_season_counts.get(_key, 0) + 1
-                        for (_yr, _sn), _cnt in sorted(_mops_season_counts.items(), reverse=True):
+                        for (_yr, _sn), _cnt in sorted(_mops_counts.items(), reverse=True):
                             st.caption(f"民國{_yr}年{_season_names2.get(_sn, f'第{_sn}季')}：**{_cnt}** 檔")
                 except Exception as _mq_e:
                     st.caption(f"⚠️ 查詢失敗：{_mq_e}")
@@ -4891,6 +4904,8 @@ with st.sidebar:
 def render_manual_paper_section():
     """【2026-10-13】手動模擬倉：自己填單的紙上交易（不下單、不連券商），與系統模擬倉分帳。
     讀寫表 manual_paper_trades；寫入只限管理員；最新價用 yfinance（已有快取）。失敗不影響其他區塊。"""
+    if not is_admin():   # 【R73】唯讀讀不到這張表，整區不顯示
+        return
     try:
         import manual_paper as _mp
         with st.expander("📝 手動模擬倉（自己下單的紙上交易，與系統模擬倉分開）", expanded=False):
@@ -5011,7 +5026,7 @@ def render_signal_cards_section():
                     _tags.setdefault(_p["symbol"], []).append("觀察")
             _syms = sorted(_tags)
             if not _syms:
-                st.caption("目前沒有持倉、雷達或候選股，沒有訊號卡可顯示。")
+                st.caption(("目前沒有持倉、雷達或候選股" if is_admin() else "目前沒有雷達或候選股") + "，沒有訊號卡可顯示。")
                 return
             _bars = _fetch_all_rows(lambda: SUPABASE_CONN.table("intraday_5min_bars")
                                     .select("symbol,bar_time,open,high,low,close,volume")
@@ -5036,7 +5051,7 @@ def render_signal_cards_section():
             _g1_opts = {"全部": None, "強勢多方": "strong_bull", "弱勢多方": "weak_bull", "方向不明": "unclear",
                         "弱勢空方": "weak_bear", "強勢空方": "strong_bear"}
             _g1_lbl = "全部"
-            _tag_lbl = _f3.radio("標記", ["全部", "持倉", "雷達", "觀察"], horizontal=True, key="sig_tag")
+            _tag_lbl = _f3.radio("標記", ["全部"] + (["持倉"] if is_admin() else []) + ["雷達", "觀察"], horizontal=True, key="sig_tag")
             _only_pass = st.checkbox("✅ 只看通過的", value=False, key="sig_only_pass")
             _side = {"多方": "long", "空方": "short"}.get(_side_lbl)
             _tag = None if _tag_lbl == "全部" else _tag_lbl
@@ -5091,8 +5106,9 @@ def render_exdiv_watchlist():
                  .lte("data_date", _end.isoformat()).order("data_date").limit(500).execute().data) or []
         with st.expander(f"💰 除息前觀察清單（未來 30 天內、尚未除息：{len(_rows)} 檔）", expanded=False):
             st.caption("資料來源：證交所／櫃買「除權除息預告表」（官方公開資料，每晚更新）。只列普通股、除息日在今天以後。"
-                       "⚠️ 資訊用，不是買進訊號：近 5 年回測（262 檔、1,238 次純現金股利）除息前 3～10 天買進、除息前一天賣，"
-                       "勝率 48～53%、扣基準後超額約 0；前 20 天勝率 58% 但各年不穩定，且未扣成本。")
+                       "⚠️ 資訊用，不是買進訊號"
+                       + ("：近 5 年回測（262 檔、1,238 次純現金股利）除息前 3～10 天買進、除息前一天賣，"
+                          "勝率 48～53%、扣基準後超額約 0；前 20 天勝率 58% 但各年不穩定，且未扣成本。" if is_admin() else "。"))
             if not _rows:
                 st.info("目前預告表裡沒有未來 30 天內要除權息的普通股（多數公司在 6～9 月除息；或今晚排程尚未更新）。")
                 return
@@ -5350,13 +5366,18 @@ def _twii_history_cached(start, end):
 
 # 【R65】私人持倉／模擬倉績效／情報／內部研究與運維面板：唯讀帳號不顯示
 ADMIN_ONLY_PANELS = frozenset({"lz_d11ee291", "lz_strategy_monitor", "lz_952c4d61", "lz_b5bc8cda", "lz_df155485", "lz_67366c97",
-                               "lz_4f4d7af2", "lz_bcb57346", "lz_78ca56b4", "lz_bt_lab"})
+                               "lz_4f4d7af2", "lz_bcb57346", "lz_78ca56b4", "lz_bt_lab", "lz_paper_daily"})
 
 
 def _lazy_panel(title, key, default=False):
     if key in ADMIN_ONLY_PANELS and not is_admin():
         return False
-    _on = st.toggle(f"▸ {title}", value=default, key=key)
+    if _uh.active():   # 【R71】整合入口：只畫選中的面板，不再多一層開關
+        _on = _uh.is_selected(key)
+        if _on:
+            st.markdown(f"#### {title}")
+    else:
+        _on = st.toggle(f"▸ {title}", value=default, key=key)
     if _on and not st.session_state.get(f"_lzlog_{key}"):
         # 每個 session 每個面板只記一次「被打開」，累積用量資料，一個月後據此決定哪些面板可以移除（批次寫入，幾乎零成本）
         st.session_state[f"_lzlog_{key}"] = True
@@ -5456,7 +5477,7 @@ st.markdown(f"""<div class='hud-box' style='margin-top:-4px;'>
 # 風格保持一致，但明確用獨立的框線+標題跟總指揮官自己手動查詢的區塊
 # 區隔開)。不放在任何nav_section判斷底下，不管切到哪個分類都看得到，
 # 才符合「傍晚統一看到」的直覺期待。
-if SUPABASE_CONN is not None:
+if SUPABASE_CONN is not None and not _uh.active():   # 【R71】整合入口頁不重複顯示這塊
     try:
         # 【R98續114新增】這個區塊原本沒有nav_section保護、也沒有快取——
         # 跟下面「隔夜自動掃描」在R98續107就已經修過的是同一種問題：
@@ -5850,7 +5871,8 @@ def render_focus_list_panel():
 
 
 try:
-    render_focus_list_panel()
+    if not _uh.active():
+        render_focus_list_panel()
 except Exception as _fl_e:
     print(f"[主戰清單] 顯示失敗：{type(_fl_e).__name__}: {_fl_e}")
 
@@ -5890,7 +5912,8 @@ def render_focus_track_panel():
 
 
 try:
-    render_focus_track_panel()
+    if not _uh.active():
+        render_focus_track_panel()
 except Exception as _ft_e:
     print(f"[主戰清單追蹤] 顯示失敗：{type(_ft_e).__name__}: {_ft_e}")
 
@@ -5900,7 +5923,7 @@ except Exception as _ft_e:
 # 淡藍色/大盤黃色都不同)明確區隔，不管切到哪個nav_section分類都看
 # 得到。時間窗口比照08:50這個更早的cutoff(比nightly_analysis_report
 # 的08:30再晚20分鐘，因為總指揮官原始要求是08:50)。
-if SUPABASE_CONN is not None:
+if SUPABASE_CONN is not None and not _uh.active():   # 【R71】整合入口頁不重複顯示這塊
     try:
         # 【R98續107修復，總指揮官實測反映：改持倉速覽的價格還是卡40秒】
         # 根因追查：這整個隔夜掃描區塊放在主畫面最上層、沒有被任何按鈕
@@ -6140,7 +6163,7 @@ if SUPABASE_CONN is not None:
                 if any(str(x).startswith("查7.") for x in _c):
                     return f"已持有→{_d}09:00開盤賣（不追買）"
                 if any(str(x).startswith("查8.") for x in _c):
-                    return f"▼做空｜{_d}開盤比昨收高3～7%才空（≥7%離漲停太近不做），13:20前回補（勝率約五成，小部位；收漲停就補不了）"
+                    return f"▼做空｜{_d}開盤比昨收高3～7%才空（≥7%離漲停太近不做），13:20前回補（" + ("勝率約五成，" if is_admin() else "") + "小部位；收漲停就補不了）"
                 _sig = str(r.get('sig') or '')
                 for k, v in (("偏多攻擊", "▲做多｜🔥可買進"), ("觀察偏多", "▲偏多｜🟡站穩再買"),
                              ("中立", "⚖️觀望"), ("轉弱謹慎", "⚠️持有者減碼"), ("偏空防守", "▼偏空｜持有者賣出")):
@@ -6181,7 +6204,8 @@ if SUPABASE_CONN is not None:
                         # (改成「5日勝率...」)，但漏了這裡的欄位標題本身還是
                         # 寫死的'歷史3日勝率'——導致表格標題寫3日、內容卻顯示
                         # 5日，同一張表兩種說法互相矛盾。這裡補上。
-                        _row_dict['最佳持有勝率'] = _best_win(_cmds, r['symbol'])
+                        if is_admin():   # 【R73】回測績效只給管理者
+                            _row_dict['最佳持有勝率'] = _best_win(_cmds, r['symbol'])
                     if any('查11' in c for c in _cmds) or _any_q11:
                         import ex_dividend_fill as _XF
                         _row_dict['近5年填息'] = (_XF.fmt_stock(_fill_map.get(r['symbol']))
@@ -6194,12 +6218,12 @@ if SUPABASE_CONN is not None:
                     _hdr = [k for k in _tbl_rows[0].keys() if k != '標註(其他查X)'] if _tbl_rows else []
                     _hdr_i = _hdr[:4] + ['標註（滑過看說明）'] + _hdr[4:]
                     render_html_rows(_hdr_i, [[_wc._esc(t_.get(k, '') if t_.get(k) is not None else '') for k in _hdr[:4]]
-                                              + [_wc.tags_html(r_.get('matched_commands'), _bt_rep2, r_['symbol'] in _small2, _small_tip2)]
+                                              + [_wc.tags_html(r_.get('matched_commands'), _bt_rep2, r_['symbol'] in _small2, _small_tip2, stats=is_admin())]
                                               + [_wc._esc(t_.get(k, '') if t_.get(k) is not None else '') for k in _hdr[4:]]
-                                              for t_, r_ in zip(_tbl_rows, rows)])
+                                              for t_, r_ in zip(_tbl_rows, rows)], stack=True)   # 【R73】390 寬會整頁左右滑
                 else:
                     st.dataframe(pd.DataFrame(_tbl_rows), width="stretch", hide_index=True)
-                if any('查4' in c for r in rows for c in r.get('matched_commands', [])):
+                if is_admin() and any('查4' in c for r in rows for c in r.get('matched_commands', [])):
                     _m = datetime.now(TAIPEI_TZ).date()
                     # 【2026-10-21】依 5 年全上市回測（cmd_playbook_bt，1,089 檔）改成看「季內位置」
                     if _m.month % 3 == 0:
@@ -6212,12 +6236,15 @@ if SUPABASE_CONN is not None:
                     else:
                         st.caption("查4 說明：現在是季初月。5 年回測：季初月投信買超持 10 日平均 −0.15%、勝率 46%，沒有優勢；"
                                    "作帳效應集中在「季底前一個月」布局、季底前幾天出場。")
-                st.caption("評分(參考)：5 年回測與實盤都顯示評分高低和之後漲跌幾乎無關（高分組沒有比較好），"
-                           "不要拿來決定做多或做空；"
-                           + ("先看「最佳持有勝率」：這一檔個股 5 年內同條件不重疊的進場（隔天開盤買、扣成本 0.585%），在 5/10/20 日中勝率最高的那組；「比大盤」為正才有加分；本股少於 8 次才退回條件全體數字。"
-                              if show_condition_cols else "查7／查8 是隔日或當沖操作，不看 5/10/20 日持有勝率，照「建議」欄的固定做法。")
-                           + "「建議」欄：查7／查8 用回測驗證過的固定做法，其餘是戰卡波段建議（評分訊號，回測鑑別力弱，僅供參考）。"
-                           "分數是 13 個因子的加減分加總，沒有硬上限（正分理論上限約 13，所以會看到 11、12；≥6 為偏多攻擊門檻）。")
+                if is_admin():
+                    st.caption("評分(參考)：5 年回測與實盤都顯示評分高低和之後漲跌幾乎無關（高分組沒有比較好），"
+                               "不要拿來決定做多或做空；"
+                               + ("先看「最佳持有勝率」：這一檔個股 5 年內同條件不重疊的進場（隔天開盤買、扣成本 0.585%），在 5/10/20 日中勝率最高的那組；「比大盤」為正才有加分；本股少於 8 次才退回條件全體數字。"
+                                  if show_condition_cols else "查7／查8 是隔日或當沖操作，不看 5/10/20 日持有勝率，照「建議」欄的固定做法。")
+                               + "「建議」欄：查7／查8 用回測驗證過的固定做法，其餘是戰卡波段建議（評分訊號，回測鑑別力弱，僅供參考）。"
+                               "分數是 13 個因子的加減分加總，沒有硬上限（正分理論上限約 13，所以會看到 11、12；≥6 為偏多攻擊門檻）。")
+                else:
+                    st.caption("評分與建議僅供參考，不是投資建議。")
                 if _any_q11:
                     import ex_dividend_fill as _XF
                     _items = [(r['symbol'], TW_STOCK_NAMES.get(r['symbol'], ''), _fill_map.get(r['symbol']))
@@ -6267,22 +6294,25 @@ if SUPABASE_CONN is not None:
             if _grp['single']:
                 with st.expander(f"做多次要：只中查3或查2（{len(_grp['single'])}檔）",
                                  expanded=False):
-                    st.caption("持有天數（2026-10-21 全上市 1,089 檔 5 年回測，扣成本）：只中查3（價值轉強）→ 抱約 60 個交易日平均 +4.6%、勝率 53%"
-                               "（加權在季線上 +6.3%、勝率 55%；季線下 +2.4%）；抱 20 日只有 +1.0%。只中查2（拉回守線）單獨沒有優勢，不當買進理由。")
+                    if is_admin():
+                        st.caption("持有天數（2026-10-21 全上市 1,089 檔 5 年回測，扣成本）：只中查3（價值轉強）→ 抱約 60 個交易日平均 +4.6%、勝率 53%"
+                                   "（加權在季線上 +6.3%、勝率 55%；季線下 +2.4%）；抱 20 日只有 +1.0%。只中查2（拉回守線）單獨沒有優勢，不當買進理由。")
                     _render_scan_row_table(_grp['single'], "os_single", show_condition_cols=True)
             if _grp.get('od'):
                 with st.expander(f"🎲 查7 漲停隔日賣（隔天開盤賣，{len(_grp['od'])}檔）", expanded=False):
-                    st.caption("怎麼用（時間點）：①這份名單是收盤後掃出來的「已漲停收盤」股票，來不及買，漲停鎖死也買不到；"
-                               "②當天 13:15 趁還沒鎖漲停先買的「13:15 買進版」5 年盤中回測為負（n=14,115，隔天 09:05 賣平均 −0.19%、勝率 41%，各條件分組都為負）→ 不採用，不要當買進訊號；"
-                               "③已持有的隔天賣點（5 年 2,828 筆）：開高≥5% 開盤直接賣（+7.2%）；開高 0～5% 09:05～09:15 賣（+1.63%，比開盤賣 +1.39% 略好）；"
-                               "開低（低於昨收）不要開盤殺，撐到收盤前賣（−1.50%，開盤賣 −2.95%）；12:00～13:25 任何時點買「還沒鎖漲停的強勢股」隔天賣都為負（含 12:45）；④不要隔天開盤追買（回測為負）；"
-                               "⑤隔天開盤比昨收高3～7%、又同時是查8 的，可另外做一筆開盤當沖空、收盤前回補（和賣出是兩筆單）。")
+                    if is_admin():
+                        st.caption("怎麼用（時間點）：①這份名單是收盤後掃出來的「已漲停收盤」股票，來不及買，漲停鎖死也買不到；"
+                                   "②當天 13:15 趁還沒鎖漲停先買的「13:15 買進版」5 年盤中回測為負（n=14,115，隔天 09:05 賣平均 −0.19%、勝率 41%，各條件分組都為負）→ 不採用，不要當買進訊號；"
+                                   "③已持有的隔天賣點（5 年 2,828 筆）：開高≥5% 開盤直接賣（+7.2%）；開高 0～5% 09:05～09:15 賣（+1.63%，比開盤賣 +1.39% 略好）；"
+                                   "開低（低於昨收）不要開盤殺，撐到收盤前賣（−1.50%，開盤賣 −2.95%）；12:00～13:25 任何時點買「還沒鎖漲停的強勢股」隔天賣都為負（含 12:45）；④不要隔天開盤追買（回測為負）；"
+                                   "⑤隔天開盤比昨收高3～7%、又同時是查8 的，可另外做一筆開盤當沖空、收盤前回補（和賣出是兩筆單）。")
                     _render_scan_row_table(_grp['od'], "os_od", show_condition_cols=False)
             if _grp['short']:
                 with st.expander(f"🩳 查8 開高放空（當沖空候選，{len(_grp['short'])}檔）", expanded=False):
-                    st.caption("怎麼用（時間點）：隔天 09:00 開盤價一出來就判斷——開盤比昨收高 3～7% 才開盤當沖空（≥7% 不做），收盤前（13:20 前）回補；"
-                               "沒開高就不做；不做多、不留倉。5 年回測（800 檔）：帳面約 +0.7%/筆、勝率約五成，但約三分之一會收在漲停補不了，"
-                               "算進補不了的損失後期望接近 0；昨日漲停鎖死、開高≥7% 最差。小部位、不硬凹。")
+                    if is_admin():
+                        st.caption("怎麼用（時間點）：隔天 09:00 開盤價一出來就判斷——開盤比昨收高 3～7% 才開盤當沖空（≥7% 不做），收盤前（13:20 前）回補；"
+                                   "沒開高就不做；不做多、不留倉。5 年回測（800 檔）：帳面約 +0.7%/筆、勝率約五成，但約三分之一會收在漲停補不了，"
+                                   "算進補不了的損失後期望接近 0；昨日漲停鎖死、開高≥7% 最差。小部位、不硬凹。")
                     _render_scan_row_table(_grp['short'], "os_short", show_condition_cols=False)
             if _grp['other']:
                 with st.expander(f"其他命中（只供查詢，{len(_grp['other'])}檔）", expanded=False):
@@ -6412,7 +6442,7 @@ if nav_section == "盤中作戰":
                                       "內外盤成交比率驗證，可信度較高。詳細判斷請點開個股戰卡"
                                       "「五檔買盤結構」。</span></span>", unsafe_allow_html=True)
                         else:
-                            st.caption("目前持倉/雷達/候選池標的都還沒有可用的五檔資料，稍後重新整理再看。")
+                            st.caption(("目前持倉/雷達/候選池" if is_admin() else "目前雷達/候選池") + "標的都還沒有可用的五檔資料，稍後重新整理再看。")
                     except Exception as _tl_e:
                         st.caption(f"五檔彙整查詢失敗（不影響其他功能）：{_tl_e}")
     except Exception:
@@ -6440,7 +6470,7 @@ if nav_section == "盤中作戰":
     # 【V160 B#11】速覽模式開關
     # 【R50修復】預設改成True——常態持倉/模擬倉區塊原本不管展開收合都會執行
     # ThreadPoolExecutor平行運算，拖慢開機速度，改預設開速覽兼顧簡潔與速度。
-    st.checkbox("⚡ 速覽模式：所有標的（持倉+雷達+觀察）攤平成一張總表，5秒掃完全部",
+    st.checkbox(f"⚡ 速覽模式：所有標的（{'持倉+雷達+觀察' if is_admin() else '雷達+觀察'}）攤平成一張總表，5秒掃完全部",
                 value=st.session_state.get('quick_overview_mode', True), key="quick_overview_mode")
 
     # 【2026-10-15 老闆指示】原「🎯 9:30三關查詢」已整併進「即時訊號卡」的「只看整體通過三關」篩選（多空兩筆都顯示，含股名）。
@@ -6452,7 +6482,7 @@ if nav_section == "盤中作戰":
     # 【R97新增，見開發歷程.md】當沖候選池顯示 + 波段/當沖、自動/人工 勝率報表
     # ==============================================================================
 if nav_section == "盤中作戰":
-    with st.expander("🎯 持倉雷達當沖篩選（週轉率+系統A評分）", expanded=False):
+    with st.expander(("🎯 持倉雷達" if is_admin() else "🎯 雷達") + "當沖篩選（週轉率+系統A評分）", expanded=False):
         if SUPABASE_CONN is None:
             st.caption("Supabase未連線，無法查詢候選池。")
         else:
@@ -6495,17 +6525,20 @@ if nav_section == "盤中作戰":
                         })
                     st.dataframe(pd.DataFrame(_pool_display), width="stretch", hide_index=True)
                     st.caption(f"共 {len(_pool_display)} 檔候選，這份名單會併入09:24-10:00的5分K三關輪詢"
-                              "（跟持倉/雷達清單取聯集）。備註欄若出現「⚠️事件標記」代表命中十大"
+                              f"（跟{'持倉/雷達' if is_admin() else '雷達'}清單取聯集）。備註欄若出現「⚠️事件標記」代表命中十大"
                               "事件分類裡的標記類事件，供人工複核，不影響是否進候選池的判斷；"
                               "命中否決類事件（增資減資/募資計劃/經營權之爭併購/內部人買賣）的"
                               "標的已經被直接排除，不會出現在這份清單。")
             except Exception as e:
                 st.caption(f"查詢失敗：{e}（可能是尚未執行supabase_migration_r97_intraday_auto_trading.sql建表）")
 
+_uh.render_header(is_admin())   # 【R71】不在整合入口時不畫任何東西
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def _load_bt_rule_panel_data(_conn, role):
     """回測規則面板需要的資料（快取 5 分鐘，避免每次互動都重查）。"""
-    out = {"rows": [], "bt_stats": [], "scan": None, "err": None}
+    out = {"rows": [], "bt_stats": [], "scan": None, "err": None, "scan_err": None}
     try:
         out["rows"] = _wc.sb_fetch_all(lambda: _conn.table("system_portfolio")
                        .select("symbol,name,status,entry_date,entry_price,exit_date,exit_price,exit_reason,"
@@ -6524,12 +6557,22 @@ def _load_bt_rule_panel_data(_conn, role):
         if _r:
             import json as _json
             out["scan"] = _json.loads(_r[0]["config_value"])
-    except Exception:
-        out["scan"] = None
+    except Exception as e:   # 【R73】讀取失敗要跟「沒有紀錄」分開
+        out["scan_err"] = f"{type(e).__name__}"
     return out
 
 
-if nav_section == "策略回測":
+if nav_section == "策略回測" and _lazy_panel("模擬倉每日檢討（買賣原因、損益、大盤、新聞時點）", "lz_paper_daily"):
+    from paper_daily import render as _render_daily_review
+    _render_daily_review(SUPABASE_CONN, st)
+
+if nav_section == "策略回測" and not st.session_state.get("_ui_hub") and not is_admin():
+    # 【R73】規則內容、掃描結果、持倉與績效是私人研究資料：唯讀只說明「不可見」，不查資料庫、也不說「沒有紀錄」
+    with st.expander("🐉 回測驗證規則", expanded=False):
+        st.caption("系統以歷史回測驗證過的選股規則做紙上模擬。規則設定、掃描結果、部位與績效僅管理者可見；"
+                   "這裡不顯示不代表沒有資料。僅供研究參考，不是投資建議。")
+
+if nav_section == "策略回測" and not st.session_state.get("_ui_hub") and is_admin():
     with st.expander("🐉 回測驗證規則（穿山惡龍＋爆量回檔＋營收動能＋舊評分修復版）：今日掃描／持倉／單檔歷史勝率", expanded=True):
         st.caption("取代「舊評分≥6 做多（實盤勝率 19.8%）」的新進場規則，目前有四條，**出場結構相近**（隔日開盤進場，"
                    "停利 12%／停損 15%（④舊評分修復版為 10%）／最長持有 20 日，報酬已扣來回成本 0.585%）：\n"
@@ -6551,7 +6594,7 @@ if nav_section == "策略回測":
         else:
             _bp = _load_bt_rule_panel_data(SUPABASE_CONN, is_admin())
             if _bp.get("err"):
-                st.caption(f"查詢失敗：{_bp['err']}")
+                st.warning(f"持倉紀錄讀取失敗（資料來源錯誤，不是沒有紀錄）：{_bp['err']}")
             _scan = _bp.get("scan") or {}
             if _scan:
                 _b = _scan.get("breadth")
@@ -6576,6 +6619,8 @@ if nav_section == "策略回測":
                     st.markdown(f"**今日盤勢**（{_rgm.get('asof', '-')}）：" + ("、".join(_ft) if _ft else "無特別旗標")
                                 + f"｜寬度(站上MA20) {_rgm.get('breadth20_pct', '-')}%｜指數距MA60 {_rgm.get('ew_vs_ma60_pct', '-')}%"
                                 + (f"｜🌡️ 盤勢閘門擋下 {_scan.get('regime_dropped')} 檔（歷史上這種盤勢該規則勝率 <5 成）" if _scan.get("regime_dropped") else ""))
+            elif _bp.get("scan_err"):
+                st.warning(f"掃描紀錄讀取失敗（資料來源錯誤，不是沒有紀錄）：{_bp['scan_err']}")
             else:
                 st.caption("尚無掃描紀錄（每晚選股階段結束後自動執行；也可在 GitHub Actions 手動跑 bt_nightly）。")
 
@@ -6612,7 +6657,7 @@ if nav_section == "策略回測":
                     "張數(可小數)": r.get("shares"), "投入≈": r.get("capital"),
                     "此股回測戰績": _bt_hist_txt(r["symbol"], r.get("strategy_tag")),
                 } for r in _hold]), width="stretch", hide_index=True)
-            if not (_pend or _hold or _closed):
+            if not (_pend or _hold or _closed) and not _bp.get("err"):
                 st.info("目前還沒有任何回測規則的紀錄。今晚選股階段結束後會開始產生。")
 
             if _closed:
@@ -6670,7 +6715,7 @@ if nav_section == "策略回測":
                     st.caption(f"載入失敗：{type(_e_sm).__name__}: {_e_sm}")
     _lzf_lz_strategy_monitor()
 
-if nav_section == "策略回測":
+if nav_section == "策略回測" and not st.session_state.get("_ui_hub") and is_admin():
     with st.expander("📊 單檔歷史勝率（回測規則）— 看這檔股票過去用這套規則表現如何", expanded=False):
         if SUPABASE_CONN is None:
             st.caption("Supabase 未連線，無法查詢。")
@@ -6737,12 +6782,13 @@ if nav_section == "策略回測":
                 try:
                     # 【2026-10-07】改分頁：PostgREST 單次上限 1000 列，超過會默默少算勝率
                     _wr_rows_all = _wc.sb_fetch_all(lambda: SUPABASE_CONN.table("system_portfolio")
-                              .select("symbol,trade_type,trigger_source,side,status,realized_pnl,realized_roi,entry_price,exit_price")
+                              .select("id,symbol,trade_type,trigger_source,side,status,realized_pnl,realized_roi,entry_price,exit_price,shares,entry_date,exit_date")
                               .eq("status", "closed").order("id"))
-                    # 【2026-10-05】排除舊版「進場即出場」假單（進出價相同、報酬 0），否則做空勝率被低估約 30 個百分點
-                    _wr_rows = [_r for _r in _wr_rows_all if not is_instant_exit_artifact(_r)]
-                    if len(_wr_rows) != len(_wr_rows_all):
-                        st.caption(f"ℹ️ 已排除 {len(_wr_rows_all) - len(_wr_rows)} 筆「進場即出場」假單（進出價相同、報酬 0）。")
+                    # 【R71】統計口徑統一走 ledger_stats：影子單、舊假單、缺損益的列都不進績效
+                    _wr_split = _ls.split(_wr_rows_all)
+                    _wr_rows = _wr_split["performance"]
+                    st.caption(f"ℹ️ 績效母體 {len(_wr_rows)} 筆；另排除影子單 {len(_wr_split['shadow'])}、進場即出場假單 "
+                               f"{len(_wr_split['artifact'])}、缺損益 {len(_wr_split['invalid'])} 筆。")
 
                     # 【R98續139新增，總指揮官指示：隔日沖也要有統計勝率，整合進
                     # 這個既有的勝率報表面板，不要另外做一個獨立面板】隔日沖策略
@@ -6771,36 +6817,12 @@ if nav_section == "策略回測":
                         print(f"[勝率報表] 查詢overnight_flip_positions失敗(不影響波段/當沖"
                               f"既有統計正常顯示)：{_of_e}")
 
-                    if not _wr_rows and not _of_rows:
+                    if not _wr_rows_all and not _of_rows:
                         st.caption("目前沒有任何已平倉/已出場的紀錄可供統計（勝率報表只計算"
                                   "已結束的交易，持倉中的部位不計入）。")
                     else:
-                        # 【R97新增】自動 vs 人工的判斷依據：trigger_source開頭是'scheduler_'
-                        # 的是系統自動觸發（scheduler_signal=波段自動選股、
-                        # scheduler_intraday=當沖自動執行），其餘（含None/空字串，代表
-                        # 手動在網頁版操作或早期沒有這個欄位的舊資料）一律歸類「人工」。
-                        def _classify_trigger(ts):
-                            # 【R97修復】stage_signal寫入的是"scheduler"（沒有底線），
-                            # stage_intraday_execute寫入的是"scheduler_intraday"——
-                            # 兩種格式不一致，原本只判斷"scheduler_"開頭會漏判
-                            # "scheduler"這個值，把波段自動選股誤歸類成人工。
-                            # 改成只要以"scheduler"開頭就算自動，涵蓋兩種格式。
-                            return "自動" if (str(ts or "").startswith("scheduler") or str(ts or "") == "bt_rule") else "人工"
-
+                        _report_rows = _ls.report_rows(_wr_rows_all)
                         _stats = {}
-                        for r in _wr_rows:
-                            _tt = r.get("trade_type") or "swing"
-                            _trig = _classify_trigger(r.get("trigger_source"))
-                            _key = (_tt, _trig)
-                            _s = _stats.setdefault(_key, {"count": 0, "win": 0, "pnl_sum": 0.0, "roi_sum": 0.0})
-                            _s["count"] += 1
-                            _pnl = r.get("realized_pnl") or 0
-                            _roi = r.get("realized_roi") or 0
-                            if _pnl > 0:
-                                _s["win"] += 1
-                            _s["pnl_sum"] += _pnl
-                            _s["roi_sum"] += _roi
-
                         # 隔日沖併入同一份_stats，用固定的("overnight_flip","自動")
                         # 當key，模式標籤在下面組報表時對應成'隔日沖'。
                         for r in _of_rows:
@@ -6814,29 +6836,23 @@ if nav_section == "策略回測":
                             _s["pnl_sum"] += _pnl
                             _s["roi_sum"] += _roi
 
-                        _mode_label = {"swing": "波段(舊規則)", "swing_bt": "回測規則(穿山惡龍/爆量回檔)", "intraday": "當沖", "intraday_shadow": "當沖影子單(短線動能，不計績效)", "overnight_flip": "隔日沖"}
-                        _report_rows = []
-                        for (tt, trig), s in sorted(_stats.items()):
-                            _win_rate = round(s["win"] / s["count"] * 100, 1) if s["count"] else 0
-                            _avg_roi = round(s["roi_sum"] / s["count"], 2) if s["count"] else 0
-                            _report_rows.append({
-                                '模式': _mode_label.get(tt, tt),
-                                '觸發方式': trig,
-                                '筆數': s["count"],
-                                '勝率': f"{_win_rate}%",
-                                '平均報酬率': f"{_avg_roi:+.2f}%",
-                                '損益加總': round(s["pnl_sum"], 0),
-                            })
+                        for s in _stats.values():
+                            _w, _a, _p = round(s["win"] / s["count"] * 100, 2), round(s["roi_sum"] / s["count"], 2), round(s["pnl_sum"], 0)
+                            _report_rows.append(_ls.report_row("隔日沖做多", "自動", {
+                                "筆數": s["count"], "扣成本涵蓋": f'{s["count"]}/{s["count"]}', "扣成本缺漏": "",
+                                "扣成本勝率%": _w, "扣成本平均報酬%": _a, "扣成本損益": _p,
+                                "勝率%": _w, "平均報酬%": _a, "損益": _p}, "已扣成本"))
                         st.dataframe(pd.DataFrame(_report_rows), width="stretch", hide_index=True)
                         # 【10/6】勝率改依族群計算（做多／做空分開，不混全體市場）
                         _sec_tbl = sector_winrate_table(_wr_rows)
                         if _sec_tbl:
                             st.markdown("**依族群（做多／做空分開）**")
-                            st.dataframe(_style_pnl_columns(pd.DataFrame(_sec_tbl), ['平均報酬%']), width="stretch", hide_index=True)
+                            st.dataframe(_style_pnl_columns(pd.DataFrame(_sec_tbl), ['扣成本平均報酬%']), width="stretch", hide_index=True)
                             st.caption("各族群樣本多半很少（⚠️太少＝不足10筆）；較可靠的族群勝率請看『系統模擬倉績效 → 依族群看勝率』的近2年回測參考。")
                         _caption = (f"統計範圍：波段/當沖已平倉紀錄共 {len(_wr_rows)} 筆"
-                                  f"+ 隔日沖已出場紀錄共 {len(_of_rows)} 筆。「自動」指"
-                                  "trigger_source以scheduler_開頭的紀錄（波段自動選股/當沖自動執行）"
+                                  f"+ 隔日沖已出場紀錄共 {len(_of_rows)} 筆。主欄是『扣成本』（推估，未含最低手續費與實際借券費）；『帳面』欄只供對帳，"
+                                  "其中舊波段與當沖未扣成本、新波段已扣。「自動」指"
+                                  "trigger_source為scheduler或bt_rule的紀錄（波段自動選股/當沖自動執行/回測規則）"
                                   "，隔日沖目前全部都是排程自動進出場；"
                                   "「人工」涵蓋網頁版手動操作，以及R97之前沒有這個欄位的舊資料"
                                   "（無法區分是否為人工，保守歸類人工）。樣本數過少時（例如個位數）"
@@ -6880,7 +6896,7 @@ if nav_section == "策略回測":
             else:
                 try:
                     _bt_rows = _wc.sb_fetch_all(lambda: SUPABASE_CONN.table("system_portfolio")
-                              .select("symbol,side,trade_type,trigger_source,entry_date,exit_date,"
+                              .select("id,symbol,side,trade_type,trigger_source,entry_date,exit_date,entry_price,exit_price,shares,status,"
                                      "realized_pnl,realized_roi")
                               .eq("status", "closed").order("id"))
                 except Exception as _bt_e:
@@ -6890,24 +6906,22 @@ if nav_section == "策略回測":
                 if not _bt_rows:
                     st.info("目前沒有已平倉交易紀錄可供回測。")
                 else:
-                    def _bt_classify_trigger(ts):
-                        return "自動" if (str(ts or "").startswith("scheduler") or str(ts or "") == "bt_rule") else "人工"
-
                     # 篩選器——跟上面勝率報表用同一套分類邏輯，維度一致不會讓總指揮官
                     # 看到兩邊數字對不上而困惑
                     _bt_f1, _bt_f2, _bt_f3 = st.columns(3)
                     with _bt_f1:
-                        _bt_type_filter = st.selectbox("模式", ["全部", "回測規則", "波段", "當沖"], key="bt_type_filter")
+                        _bt_type_filter = st.selectbox("模式", ["全部", "回測規則", "波段", "當沖", "當沖影子單"], key="bt_type_filter")
                     with _bt_f2:
-                        _bt_trig_filter = st.selectbox("觸發方式", ["全部", "自動", "人工"], key="bt_trig_filter")
+                        _bt_trig_filter = st.selectbox("觸發方式", ["全部", "自動", "人工", "手動測試"], key="bt_trig_filter")
                     with _bt_f3:
                         _bt_side_filter = st.selectbox("方向", ["全部", "做多", "做空"], key="bt_side_filter")
 
+                    # 【R71】影子單原本被算進「當沖」；改由 ledger_stats 分類，只有明確選「當沖影子單」才看得到
+                    _bt_split = _ls.split(_bt_rows)
                     _bt_filtered = []
-                    for r in _bt_rows:
-                        _tt_raw = r.get("trade_type") or "swing"
-                        _tt = "回測規則" if _tt_raw == "swing_bt" else ("波段" if _tt_raw == "swing" else "當沖")
-                        _trig = _bt_classify_trigger(r.get("trigger_source"))
+                    for r in _bt_split["shadow" if _bt_type_filter == "當沖影子單" else "performance"]:
+                        _tt = {"舊波段": "波段", "新波段": "回測規則"}.get(_ls.KIND.get(_ls.kind(r)), _ls.KIND.get(_ls.kind(r), "未知"))
+                        _trig = _ls.trigger(r.get("trigger_source"))
                         _side = "做多" if r.get("side") == "long" else "做空"
                         if _bt_type_filter != "全部" and _tt != _bt_type_filter:
                             continue
@@ -6924,45 +6938,27 @@ if nav_section == "策略回測":
                         # 真正「實現」損益的時間點，比進場日期更適合當X軸）
                         _bt_filtered.sort(key=lambda r: r.get("exit_date") or r.get("entry_date") or "")
 
-                        _cum_pnl = 0.0
-                        _peak = 0.0
-                        _max_drawdown = 0.0
-                        _equity_curve = []
-                        _wins = 0
-                        _gross_profit = 0.0
-                        _gross_loss = 0.0
-                        for r in _bt_filtered:
-                            _pnl = float(r.get("realized_pnl") or 0)
-                            _cum_pnl += _pnl
-                            _peak = max(_peak, _cum_pnl)
-                            _dd = _peak - _cum_pnl
-                            _max_drawdown = max(_max_drawdown, _dd)
-                            _equity_curve.append({
-                                "date": r.get("exit_date") or r.get("entry_date"),
-                                "symbol": r.get("symbol"), "cum_pnl": _cum_pnl, "pnl": _pnl,
-                            })
-                            if _pnl > 0:
-                                _wins += 1
-                                _gross_profit += _pnl
-                            elif _pnl < 0:
-                                _gross_loss += abs(_pnl)
+                        _view = _ls.net_view(_bt_filtered)   # 勝率、淨損益、回撤取自同一批扣成本列
+                        _day_curve = _view["曲線"]
+                        _n = _view["涵蓋筆數"]
 
-                        _n = len(_bt_filtered)
-                        _win_rate = _wins / _n * 100 if _n else 0
-                        _profit_factor = (_gross_profit / _gross_loss) if _gross_loss > 0 else float("inf")
-
-                        _bt_m1, _bt_m2, _bt_m3, _bt_m4 = st.columns(4)
-                        _bt_m1.metric("總損益", f"{_cum_pnl:+,.0f}")
-                        _bt_m2.metric("勝率", f"{_win_rate:.1f}%")
-                        _bt_m3.metric("獲利因子", f"{_profit_factor:.2f}" if _profit_factor != float("inf") else "∞")
-                        _bt_m4.metric("最大回撤", f"{-_max_drawdown:,.0f}")
-                        st.caption(f"共{_n}筆已平倉交易。獲利因子=總獲利÷總虧損，>1代表整體是賺的，"
-                                  "數字越大代表賺賠比越健康。最大回撤=權益曲線從波峰回落的最大金額。")
+                        if not _n:
+                            st.warning(f"篩選到的交易都算不出扣成本值：{_view['缺漏']}")
+                        else:
+                            _bt_m1, _bt_m2, _bt_m3, _bt_m4 = st.columns(4)
+                            _bt_m1.metric("淨損益(扣成本)", f"{_view['損益']:+,.0f}")
+                            _bt_m2.metric("淨勝率", f"{_view['勝率%']:.1f}%")
+                            _bt_m3.metric("獲利因子", f"{_view['獲利因子']:.2f}" if _view['獲利因子'] is not None else "∞")
+                            _bt_m4.metric("最大回撤", f"{-_view['最大回撤']:,.0f}")
+                        st.caption(f"涵蓋 {_n}/{_view['母體筆數']} 筆"
+                                   + (f"（未納入：{_view['缺漏']}）" if _view['缺漏'] else "")
+                                   + f"｜帳面損益（{_ls.fee_label(_bt_filtered)}，只供對帳）{_view['帳面損益']:+,.0f} 元")
+                        st.caption("獲利因子=總獲利÷總虧損，>1代表整體是賺的。最大回撤=扣成本權益曲線從波峰回落的最大金額。")
 
                         try:
                             import plotly.graph_objects as go
-                            _dates = [e["date"] for e in _equity_curve]
-                            _cums = [e["cum_pnl"] for e in _equity_curve]
+                            _dates = [e["date"] for e in _day_curve]
+                            _cums = [e["cum_pnl"] for e in _day_curve]
                             _fig = go.Figure()
                             _fig.add_trace(go.Scatter(x=_dates, y=_cums, mode="lines+markers",
                                                      name="累積損益", line=dict(color="#2979ff", width=2)))
@@ -6974,11 +6970,13 @@ if nav_section == "策略回測":
                             st.caption(f"圖表繪製失敗：{_bt_chart_e}")
 
                         with st.expander("查看逐筆交易明細", expanded=False):
-                            _bt_detail_df = pd.DataFrame([
-                                {"出場日期": e["date"], "代號": e["symbol"], "單筆損益": round(e["pnl"], 0),
-                                 "累積損益": round(e["cum_pnl"], 0)}
-                                for e in _equity_curve
-                            ])
+                            _cum_pnl, _detail = 0.0, []
+                            for e in _view["列"]:
+                                _cum_pnl += e["realized_pnl"]
+                                _detail.append({"出場日期": e.get("exit_date") or e.get("entry_date"), "代號": e.get("symbol"),
+                                                "扣成本損益": round(e["realized_pnl"], 0), "累積": round(_cum_pnl, 0),
+                                                "帳面損益": e.get("book_pnl"), "扣費依據": e["fee_basis"]})
+                            _bt_detail_df = pd.DataFrame(_detail)
                             st.dataframe(_bt_detail_df, width="stretch", hide_index=True)
     _lzf_lz_b5bc8cda()
 
@@ -7511,6 +7509,8 @@ if nav_section == "盤中作戰":
                         # 全市場即時重算——純記憶體運算，不打任何網路請求
                         _fw_results = []
                         for row in _fw_rows:
+                            if row.get("total_score_default_weight") is None:
+                                continue   # 【R74】法人資料不足的列沒有分數，不當 0 分重算
                             _detail = {fname: (row.get(_FACTOR_COL_MAP[fname]) or 0)
                                       for fname in _factor_names}
                             _new_score = apply_custom_factor_weights(_detail, _fw_weights)
@@ -7650,17 +7650,19 @@ if nav_section == "策略回測":
             # 績效統計
             _stats = get_system_portfolio_stats()
             st.markdown("**📊 系統模擬倉績效（已實現）**")
-            _perf_df = pd.DataFrame([
-                {'方向': '🔴 做多（舊評分規則）', **_stats['long_closed']},
-                {'方向': '🔵 做空', **_stats['short_closed']},
-                {'方向': '🐉 做多（回測規則合計，已扣成本）', **_stats.get('bt_closed', {'筆數': 0, '勝率%': None, '平均報酬%': None, '總損益': 0})},
-            ])
-            st.dataframe(_style_pnl_columns(_perf_df, ['平均報酬%', '總損益']),
+            _perf_df = pd.DataFrame([_ls.report_row(k, "全部", v, v['口徑']) for k, v in _stats['buckets'].items()])
+            if len(_perf_df):
+                _perf_df = _perf_df.drop(columns=['觸發方式'])
+            st.dataframe(_style_pnl_columns(_perf_df, ['扣成本平均報酬%', '扣成本損益', '帳面損益'] if len(_perf_df) else []),
                          width="stretch", hide_index=True)
             render_sector_winrate_panel(_stats.get('by_sector') or {}, get_sector_winrate_ref())
-            st.caption("※ 模擬倉損益＝(出場價−進場價)×張數×1000，**未扣手續費與證交稅**（現股來回約 0.3%～0.6%，"
-                       "當沖證交稅減半）。「平均報酬%」是各筆報酬率的平均，不是帳戶淨值；"
+            st.caption("※ 主欄『扣成本』；『帳面』欄只供對帳——舊波段與當沖帳面**未扣手續費與證交稅**，新波段帳面已扣 0.585%。"
+                       "扣成本欄把各類別換到同一口徑（舊波段做多 0.585%、做空 0.685%、當沖 0.435%，推估）。「平均報酬%」是各筆報酬率的平均，不是帳戶淨值；"
                        "排程紀錄裡的「模擬倉累計損益」才是 NT$ 金額加總。")
+            if not _stats.get('closed_loaded', True):
+                st.warning("已平倉紀錄讀取失敗，以上績效不完整，請稍後重試。")
+            if _stats.get('shadow_count'):
+                st.caption(f"👻 當沖影子單 {_stats['shadow_count']} 筆只供觀察，不列入上表。")
             if _stats.get('artifact_count'):
                 st.caption(f"ℹ️ 已排除 {_stats['artifact_count']} 筆舊版「進場即出場」假單（進出價相同、報酬 0；做空 "
                            f"{_stats.get('artifact_short', 0)}、做多 {_stats.get('artifact_long', 0)}）——它們不是真實交易，"
@@ -7680,17 +7682,19 @@ if nav_section == "策略回測":
                         _rows = [r for r in _rows if r.get('side') == 'short']
                     _detail_df = pd.DataFrame([{
                         '方向': '🔴做多' if r.get('side') == 'long' else '🔵做空',
+                        '類別': _ls.bucket(r),
                         '代號': r.get('symbol'),
                         '名稱': (TW_STOCK_NAMES.get(r.get('symbol'))
                                 or (r.get('name') if r.get('name') != r.get('symbol') else None)
                                 or r.get('symbol')),
-                        '來源': '🧪手動' if (r.get('trigger_source') or 'manual') == 'manual' else '🤖排程',
+                        '來源': _ls.source_label(r),
                         '進場日': r.get('entry_date'), '進場價': r.get('entry_price'),
                         '出場日': r.get('exit_date'), '出場價': r.get('exit_price'),
-                        '損益': r.get('realized_pnl'), '報酬%': r.get('realized_roi'),
+                        '扣成本損益': _ls.net_pnl(r), '扣成本報酬%': _ls.net_roi(r),
+                        '帳面損益': r.get('realized_pnl'), '帳面報酬%': r.get('realized_roi'),
                         '出場原因': _exit_reason_zh(r.get('exit_reason')),
                     } for r in sorted(_rows, key=lambda r: r.get('exit_date') or '', reverse=True)])
-                    st.dataframe(_style_pnl_columns(_detail_df, ['損益', '報酬%']),
+                    st.dataframe(_style_pnl_columns(_detail_df, ['扣成本損益', '扣成本報酬%', '帳面損益', '帳面報酬%']),
                                 width="stretch", hide_index=True)
             st.caption(f"目前持倉中：{_stats['holding_count']} 檔")
             if _stats['holding']:
@@ -7706,7 +7710,7 @@ if nav_section == "策略回測":
                              or (h.get('name') if h.get('name') != h.get('symbol') else None)
                              or h.get('symbol')),
                     # 【V160 新增】來源：分辨這筆是你手動測試建的，還是 GitHub Actions 排程自動建的。
-                    '來源': '🧪手動' if (h.get('trigger_source') or 'manual') == 'manual' else '🤖排程',
+                    '來源': _ls.source_label(h),
                     '進場日': h.get('entry_date'), '進場價': h.get('entry_price'),
                     '張數': h.get('shares'), '防守線': h.get('def_line'), '停利點': h.get('take_profit'),
                     '選股理由': h.get('select_reason', '—'),
@@ -7741,28 +7745,30 @@ if nav_section == "策略回測":
                             q1, q2, q3, q4 = st.columns(4)
                             q1.metric("已結算筆數", _stt['closed_count'])
                             q2.metric("持倉中", _stt['holding_count'])
-                            q3.metric("勝率%", _stt['win_rate'] if _stt['win_rate'] is not None else "—")
-                            q4.metric("累計損益", f"{_stt['total_pnl']:,.0f}"
-                                      if _stt['closed_count'] else "—")
+                            q3.metric("淨勝率%", _stt['win_rate'] if _stt['win_rate'] is not None else "—")
+                            q4.metric("累計淨損益", f"{_stt['total_pnl']:,.0f}" if _stt['total_pnl'] is not None else "—")
                             if _stt['avg_roi'] is not None:
-                                st.caption(f"平均報酬率 {_stt['avg_roi']:+.2f}%")
+                                st.caption(f"扣成本平均報酬 {_stt['avg_roi']:+.2f}%（涵蓋 {_stt['covered_count']}/{_stt['closed_count']} 筆"
+                                           + (f"，未納入：{_stt['missing_note']}" if _stt['missing_note'] else "")
+                                           + f"）｜帳面損益（對帳用）{_stt['book_pnl']:+,.0f} 元")
                             if _cl:
                                 st.markdown("**已結算紀錄**")
                                 _cl_df = pd.DataFrame([{
                                     '方向': '🔴做多' if r.get('side') == 'long' else '🔵做空',
-                                    '來源': '🧪手動' if (r.get('trigger_source') or 'manual') == 'manual' else '🤖排程',
+                                    '來源': _ls.source_label(r),
                                     '進場日': r.get('entry_date'), '進場價': r.get('entry_price'),
                                     '出場日': r.get('exit_date'), '出場價': r.get('exit_price'),
-                                    '損益': r.get('realized_pnl'), '報酬%': r.get('realized_roi'),
+                                    '扣成本損益': _ls.net_pnl(r), '扣成本報酬%': _ls.net_roi(r),
+                                    '帳面損益': r.get('realized_pnl'), '帳面報酬%': r.get('realized_roi'),
                                     '出場原因': _exit_reason_zh(r.get('exit_reason')),
                                 } for r in _cl])
-                                st.dataframe(_style_pnl_columns(_cl_df, ['損益', '報酬%']),
+                                st.dataframe(_style_pnl_columns(_cl_df, ['扣成本損益', '扣成本報酬%', '帳面損益', '帳面報酬%']),
                                             width="stretch", hide_index=True)
                             if _hd:
                                 st.markdown("**持倉中**")
                                 st.dataframe(pd.DataFrame([{
                                     '方向': '🔴做多' if r.get('side') == 'long' else '🔵做空',
-                                    '來源': '🧪手動' if (r.get('trigger_source') or 'manual') == 'manual' else '🤖排程',
+                                    '來源': _ls.source_label(r),
                                     '進場日': r.get('entry_date'), '進場價': r.get('entry_price'),
                                     '張數': r.get('shares'), '狀態': r.get('status'),
                                 } for r in _hd]), width="stretch", hide_index=True)
@@ -7891,17 +7897,10 @@ if nav_section == "策略回測":
             _sys_closed = _sys_stats_once.get('closed', [])
             _manual_closed = sb_get_manual_trade_log()
 
-            if _sample_source == "系統模擬倉":
-                _trades_for_metrics = _sys_closed
-            elif _sample_source == "我自己的手動交易":
-                _trades_for_metrics = _manual_closed
-            else:
-                _trades_for_metrics = _sys_closed + _manual_closed
-
             # 【R67新增】把「當下持倉的未實現損益」一起納入MDD計算，解除原本
             # 「只算已平倉、數字過度樂觀」的限制。用MIS即時報價一次批次抓所有持倉
             # 的現價（一支API call，成本很低），算出每檔的未實現報酬率。
-            _open_for_mdd = []
+            _price_now = {}
             try:
                 _open_raw = (_sys_stats_once.get('holding', [])
                              if _sample_source != "我自己的手動交易" else [])
@@ -7925,22 +7924,20 @@ if nav_section == "策略回測":
                         _pairs, shioaji_api_key=SHIOAJI_API_KEY,
                         shioaji_secret_key=SHIOAJI_SECRET_KEY,
                         circuit_breaker_enabled=_get_mis_circuit_breaker_setting()) if _pairs else ({}, {})
-                    for _h in _open_raw:
-                        _sym = str(_h.get('symbol', ''))
-                        _entry = float(_h.get('entry_price', 0) or 0)
-                        _q = _live_map.get(_sym) or {}
-                        _now = _q.get('price')
-                        if _entry > 0 and _now:
-                            _r = (float(_now) - _entry) / _entry * 100
-                            if _h.get('side') == 'short':
-                                _r = -_r      # 做空方向相反：跌才是賺
-                            _open_for_mdd.append({'realized_roi': _r})
+                    _price_now = {str(k): (v or {}).get('price') for k, v in _live_map.items()}
             except Exception:
-                _open_for_mdd = []      # 抓不到即時價就退回只算已平倉，不讓這段拖垮整個面板
+                _price_now = {}         # 抓不到即時價就退回只算已平倉，不讓這段拖垮整個面板
+
+            # 【R72】兩條輸入都走同一個淨值口徑（已平倉與持倉浮動損益都扣成本）
+            _risk_in = _ls.risk_inputs(_sample_source, _sys_closed, _manual_closed,
+                                       _sys_stats_once.get('holding', []), _price_now)
+            _trades_for_metrics, _open_for_mdd = _risk_in['trades'], _risk_in['open']
 
             _metrics = compute_risk_metrics(_trades_for_metrics, min_samples=10,
                                             open_positions=_open_for_mdd or None)
 
+            st.caption("口徑：扣成本（系統列為推估扣費或帳面已扣，手動紀錄寫入時已扣；持倉浮動損益扣估計來回成本）。"
+                       + (f"⚠️ {_risk_in['note']}" if _risk_in['note'] else ""))
             if not _metrics['ready']:
                 st.info(f"📊 樣本累積中：{_metrics['sample_count']}/{_metrics['min_samples']} 筆已結算交易。"
                        f"樣本太少時風報比/MDD容易被單一極端值扭曲，累積到{_metrics['min_samples']}筆才會顯示數字。")
@@ -7992,6 +7989,8 @@ if nav_section == "策略回測":
                         _true_mdd = compute_true_mdd_from_snapshots(_snap_res.data or [])
                         st.markdown("---")
                         st.markdown("**📐 真正的最大拉回（每日市值快照版，累積中）**")
+                        st.caption("口徑提醒：每日快照混合帳面（未扣費）與扣成本數字，只供參考，不是淨值回撤；"
+                                   "扣成本推估不含最低手續費 20 元、券商折讓與實際借券費。")
                         if not _true_mdd['ready']:
                             st.info(f"📊 每日快照累積中：{_true_mdd['sample_count']}/{_true_mdd['min_samples']} 天。"
                                    f"累積到{_true_mdd['min_samples']}天後，這裡會顯示用「每天實際權益」"
@@ -8208,10 +8207,9 @@ if nav_section == "情報覆盤":
         # 且排程是分批+斷點續傳（每次20檔），範圍會隨時間逐漸擴大，現在
         # 看到的檔數不代表這是全部符合條件的股票，只是「目前系統已經
         # 掃過、且符合條件」的子集合。
-        st.caption("讀取財報體質排程(`stage_financial_health_scan`)已經掃過的股票，用財務風險"
-                  "綜合評分(ROE/現金流品質/負債比/流動比率/自由現金流五個維度)+殖利率門檻"
-                  "篩選。⚠️範圍限制：只涵蓋系統關注範圍(持倉+雷達+候選池)，不是全市場，且排程"
-                  "分批進行中，檔數會隨時間增加。")
+        st.caption(("讀取財報體質排程(`stage_financial_health_scan`)已經掃過的股票，" if is_admin() else "讀取系統定期掃描過的股票，")
+                  + "用財務風險綜合評分(ROE/現金流品質/負債比/流動比率/自由現金流五個維度)+殖利率門檻篩選。⚠️範圍限制：只涵蓋系統關注範圍"
+                  + ("(持倉+雷達+候選池)" if is_admin() else "") + "，不是全市場，且分批進行中，檔數會隨時間增加。")
 
         _fh_scr_c1, _fh_scr_c2 = st.columns(2)
         with _fh_scr_c1:
@@ -8227,7 +8225,7 @@ if nav_section == "情報覆盤":
             else:
                 try:
                     _fh_all = (SUPABASE_CONN.table("financial_health_snapshot")
-                              .select("symbol,quarter_date,gross_margin,roe,cash_quality,"
+                              .select("symbol,scan_date,quarter_date,gross_margin,roe,cash_quality,"
                                      "debt_ratio,current_ratio,free_cash_flow,risk_score,risk_level")
                               .execute())
                     _fh_rows = _fh_all.data or []
@@ -8260,6 +8258,12 @@ if nav_section == "情報覆盤":
             _mkt_map = st.session_state.get('fh_screener_mkt', {})
             _yield_min = {"不限": None, "≥3%": 3.0, "≥5%": 5.0, "≥7%": 7.0}[_fh_scr_yield]
             _filtered = []
+            import fin_period as _fp
+            _fp_today = datetime.now(TAIPEI_TZ).date()
+            _n_stale = sum(1 for r in _fh_rows if _fp.status(r.get("quarter_date"), r["symbol"], _fp_today, TW_STOCK_NAMES.get(r["symbol"], ""))["code"] == "stale")
+            st.caption(f"法定期限已過、現在應有的最新財報季度：{_fp.required_quarter(_fp_today, '2330')}（一般公司）。"
+                       f"已掃描 {len(_fh_rows)} 檔中 {_n_stale} 檔同步落後（本站尚未更新到該季；個別公司也可能延遲申報）。"
+                       "資料來源：FinMind；抓取日見表內欄位，公司公告日本站未取得。")
             for r in _fh_rows:
                 _level = r.get("risk_level")
                 # risk_level為None代表這6個指標全部缺值(compute_financial_
@@ -8282,7 +8286,9 @@ if nav_section == "情報覆盤":
                     "毛利率%": r.get("gross_margin", "—"),
                     "負債比%": r.get("debt_ratio", "—"),
                     "現金流品質": r.get("cash_quality", "—"),
-                    "季度": r.get("quarter_date", "—"),
+                    "資料季度": r.get("quarter_date") or "—",
+                    "抓取日": r.get("scan_date") or "—",
+                    "狀態": _fp.status(r.get("quarter_date"), r["symbol"], _fp_today, TW_STOCK_NAMES.get(r["symbol"], ""))["label"],
                 })
             if not _filtered:
                 st.info(f"目前系統已掃描範圍內（共{len(_fh_rows)}檔），沒有符合篩選條件的股票。"
@@ -8587,8 +8593,10 @@ if nav_section == "策略回測":
         global fb_rows, fb_run_id, fb_runs_df, fb_selected, fb_status, fb_stock_input, fb_summary, fb_tech_selected
         global fb_years, mult, run_id, summary_df
         if _lazy_panel('🧪 訊號命中率回測實驗室 (V158/V159)', 'lz_3a0fff09'):
-            bt_tab1, bt_tab2, bt_tab3 = st.tabs(["📈 技術訊號回測", "🎯 查1–查12 完整濾網回測",
-                                                "📊 門檻校準結果（自動排程）"])
+            _bt_tabs = st.tabs(["📈 技術訊號回測", "🎯 查1–查12 完整濾網回測"]
+                               + (["📊 門檻校準結果（自動排程）"] if is_admin() else []))   # 【R73】內部校準只給管理者
+            bt_tab1, bt_tab2 = _bt_tabs[0], _bt_tabs[1]
+            bt_tab3 = _bt_tabs[2] if is_admin() else None
 
             with bt_tab1:
                 st.caption("驗證範圍：價量＋均線＋大盤位階技術訊號。不含法人籌碼／基本面成分，"
@@ -8597,7 +8605,7 @@ if nav_section == "策略回測":
                 bt_default_pool = sorted(set(list(st.session_state.get('pinned_stocks', {}).keys())
                                              + list(st.session_state.get('portfolio', {}).keys())))
                 bt_stock_input = st.text_input(
-                    "回測股票池（逗號分隔，預設帶入你的雷達+持倉清單）",
+                    f"回測股票池（逗號分隔，預設帶入你的{'雷達+持倉' if is_admin() else '雷達'}清單）",
                     value=",".join(bt_default_pool) if bt_default_pool else "2330,2303,2317",
                     key="bt_stock_input"
                 )
@@ -8682,7 +8690,7 @@ if nav_section == "策略回測":
                 fb_default_pool = sorted(set(list(st.session_state.get('pinned_stocks', {}).keys())
                                              + list(st.session_state.get('portfolio', {}).keys())))
                 fb_stock_input = st.text_input(
-                    "回測股票池（逗號分隔，預設帶入你的雷達+持倉清單，樣本較少較快；可自行改成更大的清單）",
+                    f"回測股票池（逗號分隔，預設帶入你的{'雷達+持倉' if is_admin() else '雷達'}清單，樣本較少較快；可自行改成更大的清單）",
                     value=",".join(fb_default_pool) if fb_default_pool else "2330,2303,2317",
                     key="fb_stock_input"
                 )
@@ -8801,44 +8809,45 @@ if nav_section == "策略回測":
                         if not fb_hist_summary.empty:
                             st.dataframe(fb_hist_summary, width="stretch", hide_index=True)
 
-            with bt_tab3:
-                # 【R87新增】門檻敏感度掃描結果——system_scheduler.py每月1號自動
-                # 跑，這裡只負責讀Supabase顯示。目前只涵蓋爆量比、六日累計漲跌，
-                # 不是完整12濾網門檻校準。
-                st.caption("每月1號由排程自動跑一次爆量比、六日累計漲跌兩組門檻的敏感度掃描，"
-                          "這裡只負責顯示結果，不會即時計算。範圍：目前只涵蓋這兩個門檻，"
-                          "不是完整12濾網的自動校準。")
-                if not SUPABASE_ENABLED:
-                    st.warning("Supabase未連線，無法讀取校準結果。")
-                else:
-                    _tc_type = st.radio("看哪一組門檻", ["爆量比 (vol_ratio)", "六日累計漲跌 (six_day_gain)"],
-                                        horizontal=True, key="tc_type_pick")
-                    _tc_type_key = "vol_ratio" if "vol_ratio" in _tc_type else "six_day_gain"
-                    try:
-                        _tc_res = (SUPABASE_CONN.table("threshold_calibration_results").select("*")
-                                  .eq("threshold_type", _tc_type_key).order("run_date", desc=True)
-                                  .limit(50).execute())
-                        _tc_rows = _tc_res.data if _tc_res and _tc_res.data else []
-                    except Exception as _tc_e:
-                        _tc_rows = []
-                        st.warning(f"讀取失敗（可能是尚未執行 supabase_migration_r87_threshold_calibration.sql "
-                                  f"建表）：{_tc_e}")
-                    if not _tc_rows:
-                        st.info("目前還沒有掃描結果——排程要到每月1號才會自動跑第一次，"
-                               "或者你可以透過側欄的GitHub Actions觸發功能立即手動執行一次"
-                               "（stage選threshold_calibration）。")
+            if bt_tab3 is not None:
+                with bt_tab3:
+                    # 【R87新增】門檻敏感度掃描結果——system_scheduler.py每月1號自動
+                    # 跑，這裡只負責讀Supabase顯示。目前只涵蓋爆量比、六日累計漲跌，
+                    # 不是完整12濾網門檻校準。
+                    st.caption("每月1號由排程自動跑一次爆量比、六日累計漲跌兩組門檻的敏感度掃描，"
+                              "這裡只負責顯示結果，不會即時計算。範圍：目前只涵蓋這兩個門檻，"
+                              "不是完整12濾網的自動校準。")
+                    if not SUPABASE_ENABLED:
+                        st.warning("Supabase未連線，無法讀取校準結果。")
                     else:
-                        _tc_df = pd.DataFrame(_tc_rows)
-                        _tc_latest_date = _tc_df['run_date'].max()
-                        _tc_latest = _tc_df[_tc_df['run_date'] == _tc_latest_date].sort_values('threshold_value')
-                        st.markdown(f"**最新一次掃描（{_tc_latest_date}）**")
-                        st.dataframe(_tc_latest[['threshold_value', 'sample_count', 'win_rate', 'avg_return']],
-                                    width="stretch", hide_index=True)
-                        st.line_chart(_tc_latest.set_index('threshold_value')[['win_rate']])
-                        st.caption("💡 判讀提示：如果曲線在某個門檻附近平穩(高原區)，代表那一帶都是可信賴的門檻；"
-                                  "如果曲線忽高忽低、單一點暴衝，代表那個門檻可能是樣本不足或巧合造成的孤峰，"
-                                  "不建議直接採用。決定要不要調整程式碼裡的門檻常數，還是要你自己看過這份數據"
-                                  "再決定，系統不會自動修改任何判斷邏輯。")
+                        _tc_type = st.radio("看哪一組門檻", ["爆量比 (vol_ratio)", "六日累計漲跌 (six_day_gain)"],
+                                            horizontal=True, key="tc_type_pick")
+                        _tc_type_key = "vol_ratio" if "vol_ratio" in _tc_type else "six_day_gain"
+                        try:
+                            _tc_res = (SUPABASE_CONN.table("threshold_calibration_results").select("*")
+                                      .eq("threshold_type", _tc_type_key).order("run_date", desc=True)
+                                      .limit(50).execute())
+                            _tc_rows = _tc_res.data if _tc_res and _tc_res.data else []
+                        except Exception as _tc_e:
+                            _tc_rows = []
+                            st.warning(f"讀取失敗（可能是尚未執行 supabase_migration_r87_threshold_calibration.sql "
+                                      f"建表）：{_tc_e}")
+                        if not _tc_rows:
+                            st.info("目前還沒有掃描結果——排程要到每月1號才會自動跑第一次，"
+                                   "或者你可以透過側欄的GitHub Actions觸發功能立即手動執行一次"
+                                   "（stage選threshold_calibration）。")
+                        else:
+                            _tc_df = pd.DataFrame(_tc_rows)
+                            _tc_latest_date = _tc_df['run_date'].max()
+                            _tc_latest = _tc_df[_tc_df['run_date'] == _tc_latest_date].sort_values('threshold_value')
+                            st.markdown(f"**最新一次掃描（{_tc_latest_date}）**")
+                            st.dataframe(_tc_latest[['threshold_value', 'sample_count', 'win_rate', 'avg_return']],
+                                        width="stretch", hide_index=True)
+                            st.line_chart(_tc_latest.set_index('threshold_value')[['win_rate']])
+                            st.caption("💡 判讀提示：如果曲線在某個門檻附近平穩(高原區)，代表那一帶都是可信賴的門檻；"
+                                      "如果曲線忽高忽低、單一點暴衝，代表那個門檻可能是樣本不足或巧合造成的孤峰，"
+                                      "不建議直接採用。決定要不要調整程式碼裡的門檻常數，還是要你自己看過這份數據"
+                                      "再決定，系統不會自動修改任何判斷邏輯。")
     _lzf_lz_3a0fff09()
 
 if nav_section == "情報覆盤":
@@ -9759,7 +9768,11 @@ if nav_section == "盤中作戰":
                         _fh_c2.metric("ROE(年化估計)", f"{_fh['roe']}%" if _fh['roe'] is not None else "—")
                         _fh_c3.metric("營業現金流/淨利", f"{_fh['cash_quality']}x" if _fh['cash_quality'] is not None else "—")
                         if _fh.get('quarter_date'):
-                            st.caption(f"資料季度：{_fh['quarter_date']}")
+                            import fin_period as _fp
+                            st.caption(f"資料季度：{_fh['quarter_date']}｜"
+                                       + _fp.status(_fh['quarter_date'], code, datetime.now(TAIPEI_TZ).date(),
+                                                    TW_STOCK_NAMES.get(code, ""))["label"]
+                                       + "｜來源 FinMind（公告日未取得）")
                         if _fh.get('cash_quality_note'):
                             st.caption(_fh['cash_quality_note'])
 

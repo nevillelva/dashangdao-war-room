@@ -27,6 +27,8 @@ class _Q:
 class FakeSB:
     def table(self, name): return _Q(DATA.get(name, []))
 SUPABASE_CONN = FakeSB()
+def is_admin():   # 【R73】管理者畫面
+    return True
 TW_STOCK_NAMES = {"2884": "玉山金"}
 ''' + FUNC_SRC + '''
 render_exdiv_watchlist()
