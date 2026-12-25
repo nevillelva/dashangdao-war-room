@@ -146,6 +146,66 @@ sb = SB({"official_open_data": [{"dataset": "close_otc", "data_date": today.isof
 got = od.load_symbol(sb, "3000")
 check("戰卡讀取排除 close_otc", "pledge" in got and "close_otc" not in got)
 
+# ── 【R73】workflow 要有看得見的乾跑選項、預設乾跑、確實傳 TPEX_CLOSE_DRY ──
+import os
+import re
+from pathlib import Path
+
+yml = (Path(__file__).parent / ".github/workflows/system_scheduler.yml").read_text(encoding="utf-8")
+
+
+def block(text, key):
+    """取出 yml 中某個 key 底下（縮排更深）的內容；CI 沒有 PyYAML，用縮排解析。"""
+    lines = text.splitlines()
+    for i, ln in enumerate(lines):
+        if ln.split("#")[0].strip() == key + ":":
+            ind, out = len(ln) - len(ln.lstrip()), []
+            for x in lines[i + 1:]:
+                if x.strip() and len(x) - len(x.lstrip()) <= ind:
+                    break
+                out.append(x)
+            return "\n".join(out)
+    return ""
+
+
+inputs = block(block(yml, "workflow_dispatch"), "inputs")
+mode = block(inputs, "tpex_close_mode")
+check("yml：有 tpex_close_mode 輸入、choice、預設 dry",
+      "type: choice" in mode and re.search(r"default:\s*'dry'", mode) is not None
+      and re.findall(r"^\s*-\s*(\w+)\s*$", mode, re.M) == ["dry", "write"])
+expr = re.search(r"^\s*TPEX_CLOSE_DRY:\s*\$\{\{(.+?)\}\}\s*$", block(yml, "env"), re.M)
+m = re.fullmatch(r"\s*github\.event\.inputs\.tpex_close_mode\s*(==|!=)\s*'(\w+)'\s*&&\s*'(\d)'\s*\|\|\s*'(\d)'\s*",
+                 expr.group(1) if expr else "")
+
+
+def env_value(choice):
+    op, lit, a, b = m.groups()
+    return a if (choice == lit) == (op == "==") else b
+
+
+check("yml：只有明選 write 才不乾跑（空值／排程觸發／dry 都乾跑）",
+      bool(m) and [env_value(c) for c in ("", "dry", "write")] == ["1", "1", "0"])
+
+import requests as rq
+import system_scheduler as ss
+
+seen, logs = [], []
+orig = (tc.sync, ss._log_stage_run)
+tc.sync = lambda sb, f, today, td, dry=False: (seen.append(dry), {"status": "dry" if dry else "filled"})[1]
+ss._log_stage_run = lambda *a, **_k: logs.append(a)
+old_env = os.environ.pop("TPEX_CLOSE_DRY", None)
+try:
+    for v in (None, "", "1", "0"):
+        if v is not None:
+            os.environ["TPEX_CLOSE_DRY"] = v
+        ss.stage_tpex_close_sync(SB())
+    check("程式：未設定／空值／1 都乾跑，只有 0 才寫入", seen == [True, True, True, False])
+finally:
+    tc.sync, ss._log_stage_run = orig
+    os.environ.pop("TPEX_CLOSE_DRY", None)
+    if old_env is not None:
+        os.environ["TPEX_CLOSE_DRY"] = old_env
+
 if fails:
     print(f"\n{len(fails)} 項失敗"); sys.exit(1)
 print("\n全部通過")

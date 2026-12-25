@@ -231,6 +231,14 @@ on:
         required: false
         default: ''
         type: string
+      tpex_close_mode:
+        description: '【只給 tpex_close_sync】dry = 乾跑（只抓取與驗證，不寫入上櫃收盤，預設）；write = 實際寫入'
+        required: false
+        default: 'dry'
+        type: choice
+        options:
+          - dry
+          - write
 
 # 【2026-10-07】防呆：①同一階段（或同一條 cron）不並行，排隊中的重複觸發只保留最新一個（不取消執行中的）；
 # ②整個 job 最長 90 分鐘（最長的 signal 約 25~39 分鐘），避免卡住時燒滿預設的 6 小時。
@@ -303,6 +311,7 @@ jobs:
           INTRADAY_KBAR_TEST_MINUTES: ${{ github.event.inputs.test_minutes }}
           DIAG_SYMBOL: ${{ github.event.inputs.diag_symbol }}
           BT_DRY_RUN: ${{ github.event.inputs.bt_dry_run }}
+          TPEX_CLOSE_DRY: ${{ github.event.inputs.tpex_close_mode != 'write' && '1' || '0' }}
           BT_RISK_FAIL_CLOSED: "1"   # WIN-01：swing_bt 新單風控 fail-closed（2026-12-10 使用者核准啟用；關閉＝刪除此行）
           PREMARKET_DRY: ${{ github.event.inputs.premarket_mode == 'dry' && '1' || '' }}
           PREMARKET_FORCE: ${{ github.event.inputs.premarket_mode == 'force' && '1' || '' }}

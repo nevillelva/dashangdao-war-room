@@ -12538,11 +12538,11 @@ def stage_broker_style(sb):
 
 def stage_tpex_close_sync(sb):
     """【R72】上櫃每日收盤（tpex_close.py）→ official_open_data dataset=close_otc。只手動觸發；
-    環境變數 TPEX_CLOSE_DRY=1 只驗證不寫入。非 200 即停、不重試。公開日誌只印數量。"""
+    預設乾跑（只抓取與驗證）；環境變數 TPEX_CLOSE_DRY=0 才寫入。非 200 即停、不重試。公開日誌只印數量。"""
     import requests as _rq
     import tpex_close as _tc
     today = datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d")
-    dry = os.environ.get("TPEX_CLOSE_DRY") == "1"
+    dry = os.environ.get("TPEX_CLOSE_DRY", "").strip() != "0"
 
     def _fetch():
         r = _rq.get(_tc.URL, headers={"Accept": "application/json", "User-Agent": "warroom-research/1.0"},
