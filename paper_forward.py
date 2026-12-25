@@ -134,3 +134,14 @@ def archive(store, report):
     if back != data:
         raise RuntimeError("封存回讀校驗失敗")
     return {"path": path, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def restore(store, path):
+    """從私有 Storage 取回一份封存報告；檔名內的內容雜湊不符就拒絕。寫回資料庫由呼叫端用 paper_daily.save。"""
+    data = store.get(path)
+    if data is None:
+        raise RuntimeError("封存物件不存在")
+    raw = gzip.decompress(data)
+    if not path.endswith(hashlib.sha256(raw).hexdigest() + ".json.gz"):
+        raise RuntimeError("封存雜湊不符")
+    return json.loads(raw)

@@ -682,7 +682,7 @@ def main():
             save(sb, r, env("GITHUB_RUN_ID"))
             if env("REVIEW_ARCHIVE") == "1":
                 import db_archive
-                pf.archive(db_archive.storage_from_env(), r)
+                print(f"封存 {pf.archive(db_archive.storage_from_env(), r)['path']}")   # 路徑只含日期與內容雜湊；還原時需要
     except Exception as e:  # noqa: BLE001
         print(f"每日檢討失敗：{type(e).__name__}")
         return 1
