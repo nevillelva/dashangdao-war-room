@@ -7473,6 +7473,8 @@ def fetch_pe_history(symbol, token, years=3, sb=None):
             if len(rows) >= 1:
                 df = pd.DataFrame(rows)
                 df = df.rename(columns={"pe": "PER", "pb_ratio": "PBR"})
+                # 查詢取「最新 1000 筆」所以是新到舊；下游以最後一筆當最新值，與 FinMind 路徑一樣要由舊到新
+                df = df.sort_values("trade_date").reset_index(drop=True)
                 for col in ("PER", "PBR", "dividend_yield"):
                     if col in df.columns:
                         df[col] = pd.to_numeric(df[col], errors="coerce")
