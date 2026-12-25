@@ -145,6 +145,50 @@ check("傳輸錯誤：重試 2 次後停", r["status"] == "stopped_transport" an
 check("缺控制列：拒絕", ih.run(SB({}), http(), sleep=nosleep)["status"] == "no_control")
 check("公開摘要只有狀態與數量", all(k == "status" or isinstance(v, int) for k, v in r.items()))
 
+
+
+# 暫時性資料庫錯誤（例如 500）：有限重試
+def flaky_db(table, fail_times, op):
+    class FQ(Q):
+        def execute(self):
+            is_op = (self.up is not None) == (op == "write")
+            if self.name == table and is_op and left[0] > 0 and (op == "write" or self.f):
+                left[0] -= 1
+                raise RuntimeError("500")
+            return super().execute()
+
+    class FSB(SB):
+        def table(self, n): return FQ(self.db, n)
+
+    left = [fail_times]
+    return FSB
+
+
+d, slept = db(), []
+r = ih.run(flaky_db("inst_holding", 2, "read")(d), http(), dry=False, sleep=slept.append)
+check("讀既有列失敗 2 次後成功", r["status"] == "complete" and sorted(staged(d)) == ["1101", "1102"])
+d = db()
+r = ih.run(flaky_db("bt_dataset", 1, "write")(d), http(), dry=False, sleep=nosleep)
+check("寫暫存失敗 1 次後成功", r["status"] == "complete" and r["written"] == 2 and len(staged(d)) == 2)
+d, calls = db(), []
+
+
+class Dead(Q):
+    def execute(self):
+        if self.name == "inst_holding" and any(f({"symbol": "1102"}) for f in self.f[:1]):
+            calls.append(1)
+            raise RuntimeError("500")
+        return super().execute()
+
+
+class DeadSB(SB):
+    def table(self, n): return Dead(self.db, n)
+
+
+r = ih.run(DeadSB(d), http(), dry=False, sleep=nosleep)
+check("持續失敗：有限次後停、已抓到的仍寫入暫存", r["status"] == "stopped_db" and len(calls) == 1 + ih.DB_RETRIES
+      and sorted(staged(d)) == ["1101"] and r["written"] == 1)
+
 here = os.path.dirname(os.path.abspath(__file__))
 yml = open(os.path.join(here, ".github/workflows/system_scheduler.yml"), encoding="utf-8").read()
 src = open(os.path.join(here, "system_scheduler.py"), encoding="utf-8").read()
