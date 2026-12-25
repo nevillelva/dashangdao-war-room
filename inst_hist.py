@@ -22,6 +22,19 @@ TABLE = "bt_dataset"
 SOURCE = "FinMind TaiwanStockInstitutionalInvestorsBuySell"
 DATASET = "TaiwanStockInstitutionalInvestorsBuySell"
 MIN_OVERLAP = 3
+DB_RETRIES = 3          # 資料庫暫時性錯誤（如 500）重試次數
+DB_WAIT = 3.0
+
+
+def _retry(fn, sleep):
+    """讀取與「只插缺列」的寫入都可安全重試；超過次數把例外丟給呼叫端。"""
+    for attempt in range(DB_RETRIES + 1):
+        try:
+            return fn()
+        except Exception:  # noqa: BLE001
+            if attempt == DB_RETRIES:
+                raise
+            sleep(DB_WAIT * (attempt + 1))
 
 
 def _complete_dates(raw):
@@ -79,13 +92,14 @@ def _existing(sb, sym, start, end):
 def run(sb, http_get, dry=True, max_requests=SH.MAX_REQUESTS, interval=SH.INTERVAL, sample=3, sleep=time.sleep):
     """http_get(symbol, start, end) -> (status_code, data_list)。回傳只含狀態與數量。
     乾跑（預設）：只抽 sample 檔驗證來源與交叉比對，不寫入。非 200 立即停止、不重試；傳輸錯誤最多重試 SH.RETRIES 次。"""
-    ctl = sb.table(TABLE).select("meta").eq("set_name", CONTROL_SET).eq("part", 0).execute().data or []
+    ctl = _retry(lambda: sb.table(TABLE).select("meta").eq("set_name", CONTROL_SET).eq("part", 0).execute(), sleep).data or []
     meta = (ctl[0].get("meta") if ctl else None) or {}
     start, end, targets = meta.get("start"), meta.get("end"), set(meta.get("dates") or [])
     if not (start and end and targets and all(start <= d <= end for d in targets)):
         return {"status": "no_control"}
     set_name = SET_PREFIX + end
-    done = {r["part"] for r in SH._all(lambda: sb.table(TABLE).select("part").eq("set_name", set_name).order("part"))}
+    done = {r["part"] for r in _retry(
+        lambda: SH._all(lambda: sb.table(TABLE).select("part").eq("set_name", set_name).order("part")), sleep)}
     todo = [s for s in map(str, meta.get("symbols") or []) if s.isdigit() and int(s) not in done]
     res = {"status": "dry" if dry else "complete", "targets": len(todo), "requests": 0, "staged": 0, "written": 0,
            "new_rows": 0, "overlap": 0, "mismatch": 0, "dealer_mismatch": 0, "incomplete": 0, "bad": 0,
@@ -95,7 +109,8 @@ def run(sb, http_get, dry=True, max_requests=SH.MAX_REQUESTS, interval=SH.INTERV
 
     def flush():
         if buf and not dry:
-            sb.table(TABLE).upsert(list(buf), on_conflict="set_name,part", ignore_duplicates=True).execute()
+            rows_ = list(buf)
+            _retry(lambda: sb.table(TABLE).upsert(rows_, on_conflict="set_name,part", ignore_duplicates=True).execute(), sleep)
             res["written"] += len(buf)
         buf.clear()
 
@@ -116,7 +131,12 @@ def run(sb, http_get, dry=True, max_requests=SH.MAX_REQUESTS, interval=SH.INTERV
         if code != 200:
             stop = "stopped_transport" if code is None else f"stopped_http_{code}"
             break
-        got = judge(rows, sym, start, end, targets, _existing(sb, sym, start, end))
+        try:
+            old = _retry(lambda: _existing(sb, sym, start, end), sleep)
+        except Exception:  # noqa: BLE001  讀不到既有列就不能交叉驗證：停下，已抓到的照常寫暫存
+            stop = "stopped_db"
+            break
+        got = judge(rows, sym, start, end, targets, old)
         if got is None:
             res["bad"] += 1
             continue
