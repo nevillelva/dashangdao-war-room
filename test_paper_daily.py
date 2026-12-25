@@ -174,6 +174,10 @@ class Q:
     def gt(self, k, v): return self._f(lambda r: str(r.get(k)) > v)
     def like(self, k, v): return self._f(lambda r: str(r.get(k)).startswith(v.rstrip("%")))
 
+    @property
+    def not_(self):
+        return SimpleNamespace(like=lambda k, v: self._f(lambda r: not str(r.get(k)).startswith(v.rstrip("%"))))
+
     def order(self, k, desc=False):
         if desc:
             self.rows = sorted(self.rows, key=lambda r: str(r.get(k)), reverse=True)

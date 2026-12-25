@@ -15,6 +15,7 @@ import json
 from datetime import date, timedelta
 
 import paper_accounts as A
+import tw_calendar
 
 VERSION = "paper3-v1"
 SIGNAL_SOURCE = "r59-four-rules/stable-gate"      # 產生 day_input 訊號的口徑；換訊號器就要換版本
@@ -31,9 +32,12 @@ def lock_digest():
 
 def next_trading_day(day, closed=(), inclusive=False):
     d = date.fromisoformat(day) + timedelta(days=0 if inclusive else 1)
-    while d.weekday() > 4 or d.isoformat() in closed:
+    while True:
+        if d.year not in tw_calendar.CLOSED_YEARS:
+            raise A.ReplayNeeded(f"休市日曆只到 {max(tw_calendar.CLOSED_YEARS)} 年，{d.year} 年需先補官方開休市日期表")
+        if d.weekday() <= 4 and d.isoformat() not in closed:
+            return d.isoformat()
         d += timedelta(days=1)
-    return d.isoformat()
 
 
 def _rows(sb, make):

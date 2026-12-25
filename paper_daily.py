@@ -432,7 +432,7 @@ def collect(sb, day):
         r = sb.table("system_config").select("config_value").eq("config_key", k).limit(1).execute().data
         v = r[0]["config_value"] if r else {}
         return json.loads(v) if isinstance(v, str) and v.strip() else (v or {})
-    from system_scheduler import _TW_MARKET_CLOSED_2026 as closed   # 與排程同一份休市清單
+    from tw_calendar import CLOSED as closed   # 2026 部分與排程清單相同
     snap = "symbol,trade_date,close_price,trading_volume"
     # 個股歷史（均線、近高）＋訊號日前後的全市場截面（產業漲跌）
     prices = list(pages(lambda: sb.table("twse_market_snapshot").select(snap).in_("symbol", syms).gte("trade_date", back(230)).lte("trade_date", day)
@@ -640,7 +640,14 @@ def main():
         print("週末，不產生")
         return 0
     try:
-        from system_scheduler import _TW_MARKET_CLOSED_2026 as closed
+        import tw_calendar
+        closed = tw_calendar.CLOSED | {x for x in env("FORWARD_CLOSED").split(",") if x}   # 臨時停市（颱風假）
+        if int(day[:4]) not in tw_calendar.CLOSED_YEARS:
+            print(f"警示：休市日曆未涵蓋 {day[:4]} 年，請補官方開休市日期表；本次不執行")
+            return 2
+        if day in closed:
+            print("休市日，不產生")
+            return 0
         sb = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_KEY"])
         write = env("REVIEW_WRITE") == "1"
         if not write:
