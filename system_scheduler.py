@@ -12660,6 +12660,42 @@ def stage_tpex_close_sync(sb):
     return res
 
 
+def stage_snapshot_hist_fetch(sb):
+    """【R74】歷史日收盤 → 私有暫存（snapshot_hist.py），不寫正式表。只手動觸發；預設乾跑（SNAP_HIST_DRY=0 才寫暫存）。
+    一次只用一組 FinMind 憑證（SNAP_HIST_TOKEN_INDEX，預設第 2 組，避開日常排程用的第 1 組），不輪替。公開日誌只印數量。"""
+    import requests as _rq
+    import snapshot_hist as _sh
+    today = datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d")
+    dry = os.environ.get("SNAP_HIST_DRY", "").strip() != "0"
+    tokens = [t.strip() for t in os.environ.get("FINMIND_TOKEN", "").split(",") if t.strip()]
+    if not tokens:
+        print("[歷史收盤] 沒有 FinMind 憑證")
+        return {"status": "no_token"}
+    idx = int(os.environ.get("SNAP_HIST_TOKEN_INDEX") or 2)
+    token = tokens[min(max(idx, 1), len(tokens)) - 1]
+
+    def _get(sym, start, end):
+        r = _rq.get(_sh.URL, params={"dataset": "TaiwanStockPrice", "data_id": sym, "start_date": start, "end_date": end},
+                    headers={"Authorization": f"Bearer {token}"}, timeout=45, allow_redirects=False)
+        if r.status_code != 200:
+            return r.status_code, None
+        js = r.json()
+        if js.get("status") != 200:
+            return int(js.get("status") or 400), None
+        return 200, js.get("data")
+
+    try:
+        res = _sh.run(sb, _get, dry=dry)
+    except Exception as e:  # noqa: BLE001
+        res = {"status": "error", "reason": type(e).__name__}
+    note = " ".join(f"{k}={v}" for k, v in res.items())
+    print(f"[歷史收盤] {note}")
+    ok = res["status"] in ("complete", "partial", "dry")
+    _log_stage_run(sb, "snapshot_hist_fetch", today, res.get("targets", 0), res.get("written", 0),
+                   "normal" if ok else "warning", note[:300])
+    return res
+
+
 def stage_tpex_broker_sync(sb):
     """【2026-10-12】櫃買 OpenAPI 熱門股證券商進出排行（分點補充，總公司層級）。每日 1 次，驗證後寫 tpex_broker_top。"""
     import tpex_broker_top as TB
@@ -16975,7 +17011,7 @@ def main():
     print(f"🏷️ {SCHEDULER_VERSION}")
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", required=True,
-                        choices=["focus_list_build", "focus_track", "provisional_eval", "conflict_bt", "c8_card_split", "c8_mkt_bt", "c8_intraday_mkt", "cmd_playbook_bt", "hot_zone_bt", "wave_screen_5y", "counter_replay", "c6_track", "chuan_stop_bt", "short_open_card", "tail_prep", "tp_snap", "intraday_timing_bt", "intraday_combo_bt", "focus_tail_check", "mdj_archive", "close_backfill", "tpex_close_sync", "overnight_bt", "dt_broker_backfill", "price_verify", "broker_event_backfill", "card3_accept", "fm_cache_fill", "intraday_hist_backfill", "intraday_hist_analyze", "signal", "overnight_scan", "gate", "morning_exit", "time_stop_check",
+                        choices=["focus_list_build", "focus_track", "provisional_eval", "conflict_bt", "c8_card_split", "c8_mkt_bt", "c8_intraday_mkt", "cmd_playbook_bt", "hot_zone_bt", "wave_screen_5y", "counter_replay", "c6_track", "chuan_stop_bt", "short_open_card", "tail_prep", "tp_snap", "intraday_timing_bt", "intraday_combo_bt", "focus_tail_check", "mdj_archive", "close_backfill", "tpex_close_sync", "snapshot_hist_fetch", "overnight_bt", "dt_broker_backfill", "price_verify", "broker_event_backfill", "card3_accept", "fm_cache_fill", "intraday_hist_backfill", "intraday_hist_analyze", "signal", "overnight_scan", "gate", "morning_exit", "time_stop_check",
                                 "nightly_analysis_report", "tail_entry", "health",
                                 "big_holder", "broker_flows", "broker_backfill", "broker_style", "disposal_watch", "threshold_calibration",
                                 "filter_backtest", "intraday_kbar", "intraday_snap", "diag_kbars_compare", "score_ab_compare",
@@ -17295,6 +17331,8 @@ def _dispatch_stage_body(sb, args):
         run_close_backfill(sb, "-手動")
     elif args.stage == "tpex_close_sync":
         stage_tpex_close_sync(sb)
+    elif args.stage == "snapshot_hist_fetch":
+        stage_snapshot_hist_fetch(sb)
     elif args.stage == "intraday_execute":
         stage_intraday_execute(sb)
     elif args.stage == "intraday_force_exit":

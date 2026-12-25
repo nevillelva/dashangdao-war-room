@@ -164,6 +164,7 @@ on:
           - b4_macd_backfill
           - tpex_broker_sync
           - tpex_close_sync
+          - snapshot_hist_fetch
           - ai_key_probe
           - etf_issuer_scan
           - etf_twse_scan
@@ -233,6 +234,14 @@ on:
         type: string
       tpex_close_mode:
         description: '【只給 tpex_close_sync】dry = 乾跑（只抓取與驗證，不寫入上櫃收盤，預設）；write = 實際寫入'
+        required: false
+        default: 'dry'
+        type: choice
+        options:
+          - dry
+          - write
+      hist_mode:
+        description: '【只給 snapshot_hist_fetch】dry = 乾跑（抽 3 檔驗證來源、不寫入，預設）；write = 寫入私有暫存（不寫正式表）'
         required: false
         default: 'dry'
         type: choice
@@ -312,6 +321,7 @@ jobs:
           DIAG_SYMBOL: ${{ github.event.inputs.diag_symbol }}
           BT_DRY_RUN: ${{ github.event.inputs.bt_dry_run }}
           TPEX_CLOSE_DRY: ${{ github.event.inputs.tpex_close_mode != 'write' && '1' || '0' }}
+          SNAP_HIST_DRY: ${{ github.event.inputs.hist_mode != 'write' && '1' || '0' }}
           BT_RISK_FAIL_CLOSED: "1"   # WIN-01：swing_bt 新單風控 fail-closed（2026-12-10 使用者核准啟用；關閉＝刪除此行）
           PREMARKET_DRY: ${{ github.event.inputs.premarket_mode == 'dry' && '1' || '' }}
           PREMARKET_FORCE: ${{ github.event.inputs.premarket_mode == 'force' && '1' || '' }}
