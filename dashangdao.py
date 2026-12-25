@@ -178,7 +178,7 @@ from dashangdao_helpers import (
     _fmt_pullback_health, _fmt_rebound_health, _fmt_trend_regime_tag,
     _fmt_order_book_pressure, _fmt_today_liquidity, _fmt_day_trader_and_margin, _fmt_official_open_data,
     _fmt_vwap_position, _fmt_daytrade_verdict_banner, _fmt_broker_style_block, _fmt_events_block, broker_style_short_text, _fmt_main_force_cost, _fmt_vwap,
-    _pick_col, _detect_mops_industry, build_backtest_advice, assess_filter_stability,
+    _pick_col, t86_net_columns, _detect_mops_industry, build_backtest_advice, assess_filter_stability,
     # 【R98續110第二輪，這批因為第一輪已解決部分依賴而變得可搬】
     _classify_dividend_date, _clean_symbol_keyed_dict, _fmt_daytrade_summary,
     _format_live_date_human, get_intraday_projection, summarize_calibration_by_broker, BlockTimer,
@@ -3468,11 +3468,8 @@ def process_twse_csv(uploaded_files):
             df = pd.read_csv(io.StringIO(decoded_content), skiprows=1, thousands=',')
             cols = list(df.columns)
 
-            # 【修復】原本 d_col 用 ('自營商','自行買賣') 比對，會先命中「自營商買進股數(自行買賣)」而非買賣超欄
             code_col = _pick_col(cols, ['代號'])
-            f_col = _pick_col(cols, ['外陸資', '買賣超']) or _pick_col(cols, ['外資', '買賣超'], ['自營'])
-            t_col = _pick_col(cols, ['投信', '買賣超'])
-            d_col = _pick_col(cols, ['自營商', '買賣超'], ['自行買賣', '避險']) or _pick_col(cols, ['自營商', '買賣超'])
+            f_col, t_col, d_col = t86_net_columns(cols)
 
             if not code_col or not f_col:
                 st.warning(f"⚠️ 欄位辨識失敗，跳過此檔（可辨識欄位：{cols[:6]}…）")

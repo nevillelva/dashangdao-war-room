@@ -1470,6 +1470,16 @@ def _pick_col(cols, must_all, must_none=()):
     return None
 
 
+def t86_net_columns(cols):
+    """T86 CSV 表頭 → (外資, 投信, 自營商) 買賣超欄名。
+    【R75】「外陸資買賣超股數(不含外資自營商)」同時含「自營商」「買賣超」，自營商欄必須排除含「外」的欄位。"""
+    f = _pick_col(cols, ['外陸資', '買賣超']) or _pick_col(cols, ['外資', '買賣超'], ['自營'])
+    t = _pick_col(cols, ['投信', '買賣超'])
+    d = (_pick_col(cols, ['自營商', '買賣超'], ['外', '自行買賣', '避險'])
+         or _pick_col(cols, ['自營商', '買賣超'], ['外']))
+    return f, t, d
+
+
 def _detect_mops_industry(cols):
     """
     【R98續33新增，總指揮官方向：MOPS財報自助上傳，避免每次都要透過對話
