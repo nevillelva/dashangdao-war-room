@@ -7990,6 +7990,8 @@ if nav_section == "策略回測":
                         _true_mdd = compute_true_mdd_from_snapshots(_snap_res.data or [])
                         st.markdown("---")
                         st.markdown("**📐 真正的最大拉回（每日市值快照版，累積中）**")
+                        st.caption("口徑提醒：每日快照混合帳面（未扣費）與扣成本數字，只供參考，不是淨值回撤；"
+                                   "扣成本推估不含最低手續費 20 元、券商折讓與實際借券費。")
                         if not _true_mdd['ready']:
                             st.info(f"📊 每日快照累積中：{_true_mdd['sample_count']}/{_true_mdd['min_samples']} 天。"
                                    f"累積到{_true_mdd['min_samples']}天後，這裡會顯示用「每天實際權益」"
