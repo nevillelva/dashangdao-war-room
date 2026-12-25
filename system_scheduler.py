@@ -1811,7 +1811,45 @@ def compute_signal_for(symbol):
             "ma5": round(ma5, 2), "ma10": round(ma10, 2), "ma20": round(ma20, 2), "ma60": round(ma60, 2)}
 
 
-def _derive_institutional_features(inst_df):
+INST_READY_HOUR = 17          # 台北 17:00 後才預期拿得到當天的三大法人資料
+_INST_PUBLISHED_CACHE = {}
+
+
+def _expected_inst_days(now=None, n=10, trading=None):
+    """此刻「應該已有法人資料」的最近 n 個交易日（iso，新到舊）。"""
+    now = now or datetime.now(TAIPEI_TZ)
+    trading = trading or is_trading_day
+    d = now if now.hour >= INST_READY_HOUR else now - timedelta(days=1)
+    out = []
+    for _ in range(60):
+        if len(out) >= n:
+            break
+        if trading(d):
+            out.append(d.strftime("%Y-%m-%d"))
+        d -= timedelta(days=1)
+    return out
+
+
+def _inst_published_days(sb, symbol, days):
+    """用各市場的指標股判斷那幾天法人資料「整個市場有沒有進來」。查不到回 None（不據此阻擋視窗缺口）。"""
+    if sb is None or not days:
+        return None
+    ref = "8069" if symbol in OTC_SCAN_CODES else "2330"
+    key = (ref, tuple(days))
+    if key not in _INST_PUBLISHED_CACHE:
+        try:
+            rows = (sb.table("inst_holding").select("date").eq("symbol", ref)
+                    .gte("date", days[-1]).execute().data) or []
+        except Exception as e:
+            print(f"[inst_published] 查詢失敗：{type(e).__name__}")
+            return None
+        if not rows:
+            return None
+        _INST_PUBLISHED_CACHE[key] = {str(r.get("date"))[:10] for r in rows}
+    return _INST_PUBLISHED_CACHE[key]
+
+
+def _derive_institutional_features(inst_df, expected_days=None, published_days=None):
     """
     【R97新增】從fetch_institutional_history()回傳的DataFrame（欄位：
     f_buy/t_buy/d_buy/margin_diff，依日期排序不保證）derive出
@@ -1821,29 +1859,56 @@ def _derive_institutional_features(inst_df):
     走本機SQLite快取的路徑算出來的，這裡改成直接對fetch_institutional_
     history的原始欄位做同一件事，數值意義相同，只是資料來源不同）。
 
-    inst_df為None或空時，全部回傳None——determine_signal對None的處理是
-    「這個因子沒有資料，不觸發」，不會報錯。
+    【R74】資料不足一律回 None 並標 inst_missing=True，呼叫端必須阻擋受影響訊號：
+      ・只有融資、沒有法人值的列不算法人資料（原本會算出 NaN 或 0）；
+      ・最新法人日期早於 expected_days[0]（舊資料不可當今天）；
+      ・近 5 個交易日中有「整個市場沒公布」的日子（published_days 判斷）。
     """
     empty = {"f_single": None, "t_single": None, "f_5d": None, "f_10d": None,
-             "foreign_buy_streak3": None}
-    if inst_df is None or inst_df.empty:
+             "foreign_buy_streak3": None, "inst_missing": True, "inst_date": None}
+    if inst_df is None or inst_df.empty or "f_buy" not in inst_df:
         return empty
-    df = inst_df.copy()
+    df = inst_df[inst_df["f_buy"].notna()].copy()
     df.index = pd.to_datetime(df.index, errors="coerce")
     df = df[df.index.notna()].sort_index(ascending=False)   # 新到舊
     if df.empty:
         return empty
+    have = [d.strftime("%Y-%m-%d") for d in df.index]
+    if expected_days:
+        window = expected_days[:5]
+        gap = published_days is not None and any(d not in published_days and d not in have for d in window)
+        if have[0] < expected_days[0] or gap:
+            return dict(empty, inst_date=have[0])
     latest = df.iloc[0]
-    f_single = float(latest.get("f_buy", 0.0) or 0.0)
-    t_single = float(latest.get("t_buy", 0.0) or 0.0)
+    f_single = float(latest["f_buy"])
+    t_single = float(latest["t_buy"]) if "t_buy" in df and pd.notna(latest["t_buy"]) else None
     df_5d, df_10d = df.head(5), df.head(10)
-    f_5d = float(df_5d["f_buy"].sum()) if "f_buy" in df_5d else None
-    f_10d = float(df_10d["f_buy"].sum()) if "f_buy" in df_10d else None
+    f_5d = float(df_5d["f_buy"].sum())
+    f_10d = float(df_10d["f_buy"].sum())
     df_3d = df.head(3)
-    foreign_buy_streak3 = (bool((df_3d["f_buy"] > 0).all())
-                            if "f_buy" in df_3d and len(df_3d) >= 3 else None)
+    foreign_buy_streak3 = bool((df_3d["f_buy"] > 0).all()) if len(df_3d) >= 3 else None
     return {"f_single": f_single, "t_single": t_single, "f_5d": f_5d, "f_10d": f_10d,
-            "foreign_buy_streak3": foreign_buy_streak3}
+            "foreign_buy_streak3": foreign_buy_streak3, "inst_missing": False, "inst_date": have[0]}
+
+
+def _split_inst_blocked(sigs):
+    """回傳 (可用, 因法人資料不足被阻擋)。"""
+    return ([s for s in sigs if not s.get("inst_missing")], [s for s in sigs if s.get("inst_missing")])
+
+
+def _factor_row(run_date, sig):
+    """factor_snapshot 一列。法人資料不足時，依賴它的因子與總分記 None（不是 0）。"""
+    fd = sig.get("factor_detail") or {}
+    row = {"trade_date": run_date, "symbol": sig["symbol"]}
+    for k in ("ma_position", "foreign_buy", "volume_ratio", "open_high_close_low", "buffer_pct", "landmine",
+              "ma_compression_breakout", "institutional_resonance", "institutional_persistence", "revenue_momentum"):
+        row["f_" + k] = fd.get(k, 0)
+    row["total_score_default_weight"] = sig["score"]
+    if sig.get("inst_missing"):
+        for k in ("f_foreign_buy", "f_landmine", "f_institutional_resonance", "f_institutional_persistence",
+                  "total_score_default_weight"):
+            row[k] = None
+    return row
 
 
 def _derive_revenue_features(rev_df):
@@ -2060,11 +2125,12 @@ def compute_full_signal_for(symbol, fm_token="", sb=None):
     # 真實發生的事實，才是可靠的訊號，比事先猜測剩多少額度準確，也比
     # 靠「連續N檔空結果」這種間接跡象更快、更直接。】
     _finmind_rate_limited = False
-    inst_feat = {"f_single": None, "t_single": None, "f_5d": None, "f_10d": None,
-                 "foreign_buy_streak3": None}
+    inst_feat = _derive_institutional_features(None)
     try:
         inst_df = fetch_institutional_history(symbol, years=0.2, token=fm_token, sb=sb)
-        inst_feat = _derive_institutional_features(inst_df)
+        _inst_days = _expected_inst_days()
+        inst_feat = _derive_institutional_features(inst_df, expected_days=_inst_days,
+                                                   published_days=_inst_published_days(sb, symbol, _inst_days[:5]))
     except FinMindAPIError as e:
         if e.reason == "rate_limited":
             _finmind_rate_limited = True
@@ -2316,8 +2382,8 @@ def compute_full_signal_for(symbol, fm_token="", sb=None):
             # 【R98續109更新】is_yesterday_strong/div_yield已補齊真實
             # 計算（見上方），不再是安全預設值——查8(昨日強勢動能延續)/
             # 查11(殖利率)現在能在排程端正確判斷了。
-            "t_buy": inst_feat["t_single"] if inst_feat["t_single"] is not None else 0.0,
-            "f_buy": inst_feat["f_single"] if inst_feat["f_single"] is not None else 0.0,
+            "t_buy": inst_feat["t_single"], "f_buy": inst_feat["f_single"],
+            "inst_missing": inst_feat["inst_missing"], "inst_date": inst_feat["inst_date"],
             "rev_yoy": rev_feat["rev_yoy"], "landmine": landmine,
             # 【2026-10-17】查指令名實相符所需特徵（與回測同一個函式）
             "rev_mom": rev_feat["rev_mom"], "rev_cycle_up": _wc.rev_cycle_up(_rev_yoys),
@@ -8658,21 +8724,10 @@ def stage_signal(sb):
         # 【R97續20新增】每一檔的因子明細都留一份，供多因子權重可視化
         # (深版)+回測工作台使用——這是compute_full_signal_for既有運算的
         # 副產品，不多花任何額外網路成本，只是多存一筆到factor_snapshot。
-        _fd = sig.get("factor_detail") or {}
-        _factor_snapshot_rows.append({
-            "trade_date": run_date, "symbol": sym,
-            "f_ma_position": _fd.get("ma_position", 0),
-            "f_foreign_buy": _fd.get("foreign_buy", 0),
-            "f_volume_ratio": _fd.get("volume_ratio", 0),
-            "f_open_high_close_low": _fd.get("open_high_close_low", 0),
-            "f_buffer_pct": _fd.get("buffer_pct", 0),
-            "f_landmine": _fd.get("landmine", 0),
-            "f_ma_compression_breakout": _fd.get("ma_compression_breakout", 0),
-            "f_institutional_resonance": _fd.get("institutional_resonance", 0),
-            "f_institutional_persistence": _fd.get("institutional_persistence", 0),
-            "f_revenue_momentum": _fd.get("revenue_momentum", 0),
-            "total_score_default_weight": sig["score"],
-        })
+        _factor_snapshot_rows.append(_factor_row(run_date, sig))
+        # 【R74】法人資料不足：分數缺了籌碼因子，不進路線2/做多/做空/舊評分候選。
+        if sig.get("inst_missing"):
+            continue
         # 【R97續11新增，路線2「波段」側資料來源】不管有沒有過±6門檻、
         # 不管有沒有已持有排除，全市場每一檔的分數都留一份——這是既有
         # 運算的副產品，不多花任何額外運算成本，只是多存一筆。
@@ -8688,6 +8743,13 @@ def stage_signal(sb):
         if sym not in held_long and max(sig["score"], sig.get("score_nochase", sig["score"])) >= 6:
             _v2_cands.append({"symbol": sym, "score": sig["score"], "score_nochase": sig.get("score_nochase", sig["score"]),
                               "price": sig.get("price"), "reasons": sig.get("reasons") or []})
+    _inst_blocked = _split_inst_blocked([g for _, g, e in _scored if e is None and g])[1]
+    if _inst_blocked:
+        _inst_latest = max((g.get("inst_date") or "" for g in _inst_blocked), default="") or "無"
+        _inst_msg = (f"⚠️ {run_date} 法人資料不足：{len(_inst_blocked)}/{len(pool)} 檔未列入今日訊號"
+                     f"（這些檔案最新法人資料日 {_inst_latest}）。補齊 inst_holding 前，籌碼相關選股不會產生。")
+        print(f"[stage_signal] {_inst_msg}")
+        notify_telegram(_inst_msg)
     longs.sort(key=lambda x: x["score"], reverse=True)
     shorts.sort(key=lambda x: x["score"])
     # 【2026-10-07】舊評分做空加「弱勢族群」過濾（盤勢與硬性停損在 stage_tail_entry）：

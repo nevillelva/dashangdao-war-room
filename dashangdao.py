@@ -7512,6 +7512,8 @@ if nav_section == "盤中作戰":
                         # 全市場即時重算——純記憶體運算，不打任何網路請求
                         _fw_results = []
                         for row in _fw_rows:
+                            if row.get("total_score_default_weight") is None:
+                                continue   # 【R74】法人資料不足的列沒有分數，不當 0 分重算
                             _detail = {fname: (row.get(_FACTOR_COL_MAP[fname]) or 0)
                                       for fname in _factor_names}
                             _new_score = apply_custom_factor_weights(_detail, _fw_weights)

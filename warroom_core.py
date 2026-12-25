@@ -9493,6 +9493,10 @@ def evaluate_single_condition(cmd, card, c_sources=None, selected_k_patterns=Non
     c_kdj = str(card.get('kdj_str', ''))
     c_k_val = card.get('k_val')
 
+    # 【R74】法人資料不足時，依賴籌碼的指令（查3 地雷判斷、查4、查5）不得通過。
+    if card.get('inst_missing') and ("查3." in cmd or "查4." in cmd or "查5." in cmd):
+        return False
+
     if "情報雷達：" in cmd:
         return cmd.split("情報雷達：")[-1].strip() in c_sources
     if "情報黃金交叉" in cmd:
