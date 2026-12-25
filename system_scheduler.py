@@ -2645,9 +2645,21 @@ def get_scan_pool(sb, listed_codes=None):
                 raw_total += len(o)
             if tse_pool is not None and (otc_pool is not None or not otc):
                 break
-        if tse_pool is None:                          # 近 6 天沒有一天上市資料齊全：退回最新一天（舊行為），避免空池
+        if tse_pool is None:
+            # 【R74】近 6 天上市資料都不齊（人工上傳中斷）：往回找指標股 2330 有資料的日子取上市名單，
+            # 否則掃描池會默默縮掉上市甚至整個變空；缺法人資料的訊號另由 inst_missing 阻擋。
+            ref = (sb.table("inst_holding").select("date").eq("symbol", "2330").order("date", desc=True)
+                   .limit(3).execute().data) or []
+            for r in ref:
+                syms = _symbols_on_date(sb, r["date"])
+                t = {x for x in syms if x in listed_codes and x not in otc}
+                if len(t) >= MIN_TSE_ROWS:
+                    tse_pool = t
+                    raw_total += len(syms - otc)
+                    break
+        if tse_pool is None:                          # 仍找不到：最新一天（舊行為）＋上櫃名單，避免空池
             syms = _symbols_on_date(sb, dates[0])
-            return sorted(x for x in syms if x in listed_codes), len(syms)
+            return sorted({x for x in syms if x in listed_codes} | (otc_pool or set())), len(syms)
         return sorted(tse_pool | (otc_pool or set())), raw_total
     except Exception:
         return [], 0
