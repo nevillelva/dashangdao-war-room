@@ -8247,6 +8247,30 @@ def _listed_population(date_iso, day_rows):
         return None
 
 
+def _log_snapshot_price_sync(sb, run_date, n_snap, state):
+    """【R74】22:00 選股同步的紀錄：完整率與 close_backfill.coverage 同一口徑（分母＝當日上市母體），
+    不用本次來源回應的代號聯集。母體取不到＝unknown，不算成功。state＝LAST_SNAPSHOT_PRICE（只用來標示來源狀態）。"""
+    src = (state or {}).get("status", "none")
+    try:
+        import close_backfill as _cb
+        try:
+            day_rows = _twse_openapi_get("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL")
+        except Exception:  # noqa: BLE001
+            day_rows = None
+        cov = _cb.coverage(sb, run_date, population=_listed_population(run_date, day_rows))
+    except Exception as e:  # noqa: BLE001
+        print(f"[快照完整率] 無法判斷：{type(e).__name__}")
+        cov = {"ok": None, "total": None, "priced": 0}
+    if cov["ok"] is None:
+        status, gate, body = "unknown", "warning", f"有值 {cov['priced']} 檔、上市母體取不到"
+    else:
+        status = "ok" if cov["ok"] else ("partial" if cov["priced"] else "pending")
+        gate = "normal" if cov["ok"] else "pending"
+        body = f"{cov['priced']}/{cov['total']} 檔"
+    _log_stage_run(sb, "snapshot_price_sync", run_date, cov["priced"], n_snap, gate,
+                   f"{run_date} 價量狀態={status} {body}（本次來源={src}）")
+
+
 def _check_snapshot_price(sb, res, tag="", alert=False, day_rows=None):
     """【R71】確認「前一個交易日」的收盤價真的到齊，留 system_run_log；alert=True（當天最後一次重試）仍缺才推播。
     【R73】分母用當日上市母體；取不到母體記「未知」（warning），不算成功。只讀快照、只寫執行紀錄；失敗不影響主流程。"""
@@ -8667,10 +8691,8 @@ def stage_signal(sb):
     try:
         if is_trading_day(datetime.strptime(run_date, "%Y-%m-%d").replace(tzinfo=TAIPEI_TZ)):
             _n_snap = sync_twse_market_snapshot(sb, trade_date=run_date)
-            _ps = dict(_wc.LAST_SNAPSHOT_PRICE)      # 【R71】價量沒到齊不算成功：留 pending，隔日 05:30／08:00 由 close_backfill 補
-            _log_stage_run(sb, "snapshot_price_sync", run_date, _ps.get("priced") or 0, _n_snap or 0,
-                           "normal" if _ps.get("status") == "ok" else "pending",
-                           f"{run_date} 價量狀態={_ps.get('status', 'none')} {_ps.get('priced', 0)}/{_ps.get('total', 0)} 檔")
+            # 【R71】價量沒到齊不算成功：留 pending，隔日 05:30／08:00 由 close_backfill 補
+            _log_snapshot_price_sync(sb, run_date, _n_snap or 0, dict(_wc.LAST_SNAPSHOT_PRICE))
         else:      # 【2026-10-14】休市日（如 10/9 國慶補假）同步會把前一天的 PE／融資／營收標成休市日，造成假的一日
             print(f"[stage_signal] {run_date} 休市，不同步全市場快照")
     except Exception as e:
