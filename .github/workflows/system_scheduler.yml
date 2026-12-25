@@ -165,6 +165,7 @@ on:
           - tpex_broker_sync
           - tpex_close_sync
           - snapshot_hist_fetch
+          - inst_hist_fetch
           - ai_key_probe
           - etf_issuer_scan
           - etf_twse_scan
@@ -245,7 +246,7 @@ on:
           - dry
           - write
       hist_mode:
-        description: '【只給 snapshot_hist_fetch】dry = 乾跑（抽 3 檔驗證來源、不寫入，預設）；write = 寫入私有暫存（不寫正式表）'
+        description: '【只給 snapshot_hist_fetch／inst_hist_fetch】dry = 乾跑（抽 3 檔驗證來源、不寫入，預設）；write = 寫入私有暫存（不寫正式表）'
         required: false
         default: 'dry'
         type: choice
