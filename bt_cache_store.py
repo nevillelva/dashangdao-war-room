@@ -89,11 +89,21 @@ class SupabaseStorage:
         """回傳 bytes；物件不存在回 None；其他錯誤丟 StoreError。"""
         r = self.session.get(f"{self.base}/object/authenticated/{self.bucket}/{path}",
                              headers=self._headers(), timeout=self.timeout)
-        if r.status_code == 404:
+        if r.status_code == 404 or (r.status_code == 400 and _missing_object(r)):
             return None
         if r.status_code != 200:
             raise StoreError(f"下載 {path} 失敗 HTTP {r.status_code}")
         return r.content
+
+
+def _missing_object(r) -> bool:
+    """Supabase Storage 預設以 HTTP 400 回「物件不存在」（本文 statusCode 404／error not_found）。"""
+    try:
+        b = r.json()
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(b, dict) and (b.get("code") == "NoSuchKey"
+                                    or (str(b.get("statusCode")) == "404" and b.get("error") == "not_found"))
 
 
 def storage_from_env(session=None) -> SupabaseStorage:
