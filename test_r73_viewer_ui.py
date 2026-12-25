@@ -14,6 +14,11 @@ r73_seed.seed(env)
 from streamlit.testing.v1 import AppTest
 from google.protobuf.json_format import MessageToDict
 import dashangdao_helpers as H
+import warroom_core as W
+
+# 【R74】即時訊號卡只在盤中時段渲染；不固定時間的話，台北收盤後／清晨跑 CI 會少掉訊號卡、兩項檢查失敗。
+_gate_at = W.determine_active_intraday_gate
+W.determine_active_intraday_gate = lambda now=None: _gate_at(W.datetime(2026, 12, 24, 10, 30, tzinfo=W.TAIPEI_TZ))
 
 FAILS = []
 
