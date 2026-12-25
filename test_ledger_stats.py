@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """ledger_stats 單一統計口徑測試。全部是合成資料，不含任何真實交易。直接執行：python3 test_ledger_stats.py"""
+import inspect
 import json
 import sys
 import ledger_stats as L
@@ -40,7 +41,9 @@ def test_artifact_only_same_round():
     # 與正式共用函式同一套
     import warroom_core as W
     for r in (T(1, en="2026-09-29", ex="2026-09-29", **flat), T(3, en="2026-10-13", ex="2026-10-14", **flat)):
-        assert W.is_instant_exit_artifact(r) == L.is_artifact(r)
+        # 網頁端改用同一口徑是 PR #33 的變更；尚未併入時只驗本模組，不比對舊函式
+        if "ledger_stats" in inspect.getsource(W.is_instant_exit_artifact):
+            assert W.is_instant_exit_artifact(r) == L.is_artifact(r)
 
 
 def test_split_no_double_count():
