@@ -78,7 +78,8 @@ def population_from_day_rows(rows, date_iso, min_rows=MIN_ROWS):
 
 
 def population_from_company(company_rows, delist_rows, date_iso, min_rows=MIN_ROWS):
-    """上市公司基本資料（上市日期 ≤ 當日）＋當日之後才終止上市者。沒有「無成交」資訊，全部列入分母。
+    """上市公司基本資料（現行清單，上市日期 ≤ 當日）＋當日之後才終止上市者。沒有「無成交」資訊，全部列入分母。
+    終止上市清單只用來「加回」：清單含沿用代號的舊紀錄（如 2301），拿來剔除會誤刪現行公司。
     任一來源空白或格式不對 → None（寧可未知，也不用殘缺母體）。"""
     codes = set()
     for r in company_rows or []:
@@ -92,7 +93,6 @@ def population_from_company(company_rows, delist_rows, date_iso, min_rows=MIN_RO
     delisted = [(c, d) for c, d in delisted if c and d]
     if len(codes) < min_rows or not delisted:
         return None
-    codes -= {c for c, d in delisted if d <= date_iso}
     codes |= {c for c, d in delisted if d > date_iso and is_plain_code(c)}
     return {"codes": codes, "no_trade": set(), "source": "t187ap03_L+suspendListing"}
 

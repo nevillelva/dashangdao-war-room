@@ -168,6 +168,8 @@ p = pfc(comp, delist, D) or {}
 codes = p.get("codes", set())
 check("基本資料母體：當日後才上市者排除", "9999" not in codes and len(codes) == 1093)
 check("基本資料母體：當日之後下市者仍算、當日已下市者排除", "8001" in codes and "8002" not in codes and "8003" not in codes)
+p2 = pfc(comp, delist + [{"DelistingDate": "091/11/04", "Code": "1005"}], D) or {}
+check("基本資料母體：現行清單內的代號曾有舊下市紀錄（代號沿用）不得剔除", "1005" in p2.get("codes", set()))
 check("基本資料母體：任一來源空／壞 → 無母體", pfc([], delist, D) is None and pfc(comp, [], D) is None and pfc(dayrows, delist, D) is None)
 
 sb = only(157)
