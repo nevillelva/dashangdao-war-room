@@ -14156,18 +14156,19 @@ def stage_financial_health_scan(sb):
         print("[財報體質排程] 目標範圍是空的，跳過本次掃描。")
         return
 
+    # 【R73】原本「這個日曆季查過就跳過」：11/14 前查到的 6/30 財報，整個 Q4 都不會再查，Q3 公告後畫面仍停在 6/30。
+    # 改看資料本身的季度是否落後（fin_period.pick_targets）。每次仍只處理一批，API 用量上限不變。
+    import fin_period as FP
     try:
-        _existing_res = sb.table("financial_health_snapshot").select("symbol, scan_quarter").execute()
-        _done = {r["symbol"] for r in (_existing_res.data or []) if r.get("scan_quarter") == _this_quarter}
+        _existing = sb.table("financial_health_snapshot").select("symbol, quarter_date, scan_date").execute().data or []
     except Exception as e:
         print(f"[財報體質排程] 查詢既有快照失敗，視為全部還沒查：{e}")
-        _done = set()
+        _existing = []
 
-    remaining = [s for s in all_symbols if s not in _done]
-    print(f"[財報體質排程] 目標範圍共{len(all_symbols)}檔，本季({_this_quarter})已查過{len(_done)}檔，"
-          f"還缺{len(remaining)}檔。")
+    remaining = FP.pick_targets(all_symbols, _existing, datetime.now(TAIPEI_TZ).date())
+    print(f"[財報體質排程] 目標範圍共{len(all_symbols)}檔，待更新{len(remaining)}檔。")
     if not remaining:
-        print("[財報體質排程] 本季目標範圍內全部查過了，本次不用做事。")
+        print("[財報體質排程] 目標範圍內沒有需要更新的，本次不用做事。")
         return
 
     _batch_size = int(os.environ.get("FINANCIAL_HEALTH_BATCH_SIZE") or "20")

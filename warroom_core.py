@@ -9689,7 +9689,7 @@ SMALLCAP_TIP = ("小型股：近 5 日平均成交金額排在上市股後 1/3�
                 "大型股 +0.87% → 小型股不追價；拉回型的做多主力（查3∧查2）小型股 +1.33%，不受影響。")
 
 
-def tags_html(matched, report=None, small=None, small_tip=None, exclude=("查2.", "查3.")):
+def tags_html(matched, report=None, small=None, small_tip=None, exclude=("查2.", "查3."), stats=True):
     """做多主力等清單的「標註」欄 HTML：每個其他命中的查X 一個可滑過的標籤（白話說明＋5 年回測數據）；小型股加提醒標籤。"""
     out = []
     seen = set()
@@ -9708,7 +9708,9 @@ def tags_html(matched, report=None, small=None, small_tip=None, exclude=("查2."
             continue
         lab, desc, key = base
         col = "#e67e22" if lab.startswith("⚠️") else ("#2ecc71" if lab.startswith("🩳") else "#888")
-        out.append(chip_html(lab, desc + (" " + cmd_stats_text(key, report) if key else ""), col))
+        if not stats:   # 【R73】唯讀：只留白話說明，回測數字不給
+            desc = desc.split("5 年回測")[0].split("回測")[0]
+        out.append(chip_html(lab, desc + (" " + cmd_stats_text(key, report) if key and stats else ""), col))
     if small:
         out.append(chip_html("⚠️小型股", small_tip or SMALLCAP_TIP, "#e74c3c"))
     return "".join(out) or "—"

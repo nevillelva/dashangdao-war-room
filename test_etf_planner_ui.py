@@ -44,6 +44,7 @@ class _Q:
 class _C:
     def table(self, t): return _Q(t)
 
+st.session_state["user_role"] = "admin"   # 【R73】唯讀分頁不同，由 test_r73_viewer_ui.py 驗
 from etf_tab import render_etf_tab
 render_etf_tab(_C())
 '''

@@ -52,6 +52,8 @@ class FakeSB:
                    "intraday_candidate_pool": POOL}.get(name, []))
 
 SUPABASE_CONN = FakeSB()
+def is_admin():   # 【R73】管理者畫面；唯讀畫面由 test_r73_viewer_ui.py 驗
+    return True
 def get_current_or_last_trading_date():
     return "2026-10-13"
 

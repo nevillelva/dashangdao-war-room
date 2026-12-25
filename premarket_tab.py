@@ -11,6 +11,7 @@ import datetime as dt
 import pandas as pd
 import streamlit as st
 
+from dashangdao_helpers import is_admin
 from safe_html import esc
 
 TPE = dt.timezone(dt.timedelta(hours=8))
@@ -193,7 +194,7 @@ def render_premarket_tab(sb):
     if sb is None:
         st.error("Supabase 未連線，早盤情報需要資料庫。")
         return
-    st.caption("每個交易日 05:30 產生（證交所重大訊息檔約 05:24 更新）、08:00 補充；同步推播到 Telegram。"
+    st.caption("每個交易日 05:30 產生（證交所重大訊息檔約 05:24 更新）、08:00 補充" + ("；同步推播到 Telegram" if is_admin() else "") + "。"
                "事件分類是**規則判斷**，AI 只負責把公告原文整理成白話，不能新增事實。僅供自己研究參考，**不是投資建議，戰情室沒有下單功能**。")
     try:
         dates = _load_dates(sb, st.session_state.get("user_role"))
@@ -230,7 +231,7 @@ def render_premarket_tab(sb):
 
     with t1:
         picks = b.get("picks") or []
-        mode = st.radio("篩選", ["全部", "偏多", "偏空", "我的持倉／雷達"], horizontal=True, key="pm_filter")
+        mode = st.radio("篩選", ["全部", "偏多", "偏空"] + (["我的持倉／雷達"] if is_admin() else []), horizontal=True, key="pm_filter")
         shown = filter_picks(picks, mode)
         if not shown:
             st.caption("沒有符合的個股。")
@@ -284,8 +285,9 @@ def render_premarket_tab(sb):
         st.write("、".join(f"{x['name']}{x['symbol']}（{x['date'][5:]}）" for x in cal.get("meetings", [])) or "—")
         st.markdown("**💰 近 7 日除權息**")
         st.write("、".join(f"{x.get('name') or x['symbol']}（{x['date'][5:]}）" for x in cal.get("exdiv", [])) or "—")
-        st.markdown("**🔔 持倉／雷達提醒**")
-        st.write("、".join(cal.get("own_flags", [])) or "—")
+        if is_admin():   # 【R73】唯讀的持倉提醒已在資料層移除，不畫空區塊
+            st.markdown("**🔔 持倉／雷達提醒**")
+            st.write("、".join(cal.get("own_flags", [])) or "—")
         st.caption("法說會日期來自公司『召開法人說明會』重大訊息的內文（官方沒有獨立的法說會行事曆資料集）；處置／注意／除權息來自證交所與櫃買中心 OpenAPI。")
 
     with t4:

@@ -6233,6 +6233,9 @@ VIEWER_PUBLIC_COLUMNS = {
                      "price_1y_date vol_1y mdd_1y sharpe_1y beta_1y aum_twd units_out aum_date holdings_date holdings_source"),
     "etf_price_daily": _c("symbol trade_date close source updated_at"),
     "stock_shares_outstanding": _c("symbol shares updated_at last_attempt_at"),
+    # 【R73】價格大幅跳動清單與查證結果（公開行情＋公開來源網址）；唯讀缺它會把未查證的價格算進組合回測
+    "etf_price_jumps": _c("symbol prev_date jump_date prev_close close"),
+    "etf_price_qc": _c("symbol jump_date status factor source_url evidence"),
     "intraday_5min_bars": _c("id symbol trade_date bar_time open high low close volume sample_count created_at outer_volume inner_volume"),
     "live_quote_cache": _c("symbol price quote_time quote_date change_pct open high low prev_close updated_at"),
     # 由公開資料算出的市場面分析（不含持倉、成本、損益）
@@ -6267,6 +6270,7 @@ VIEWER_CONFIG_KEYS = frozenset({
     "trail_stop_activate_mult", "rotation_scan_cache", "taiex_last",
     "industry_map_backup_cache", "mis_circuit_breaker_enabled", "etf_corp_actions_v1",
     "etf_no_trade_v1", "sector_map_v1",
+    "etf_price_sync_state_v1",   # 【R73】各 ETF 最後同步日（公開市場資料）；缺它唯讀的股債配置會誤報沒有價格
 })
 # 依查詢條件放行：(欄位, 允許判斷)。沒帶這個條件的查詢一律回空。
 VIEWER_KEYED_TABLES = {
