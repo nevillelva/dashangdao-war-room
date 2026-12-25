@@ -9034,6 +9034,13 @@ def fetch_financial_health(symbol, token, progress_cb=None):
         result['free_cash_flow'] = round(op_cash[0] - abs(capex[0]), 0)
         result['ok'] = True
 
+    # 【R75】金融業沒有毛利／稅後淨利科目時，資料季度改取損益表（沒有就資產負債表）的最新日期。
+    if not result['quarter_date']:
+        for _df in (fs, bs):
+            if not _df.empty and 'date' in _df.columns:
+                result['quarter_date'] = str(_df['date'].max())
+                break
+
     _report(1.0, "完成")
     return result if result['ok'] else None
 

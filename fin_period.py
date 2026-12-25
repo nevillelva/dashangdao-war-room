@@ -5,8 +5,10 @@
   https://law.moj.gov.tw/LawClass/LawSingle.aspx?flno=36&pcode=G0400001
 - 第一上市櫃（KY）半年報：季終後 2 個月；實收資本額 100 億元以上年報 75 日（本站沒有實收資本額）
   https://law.moj.gov.tw/LawClass/LawAll.aspx?pcode=G0400152 （§3 第 3、4 款）
-- 金控：Q1／Q3 45 日、作業不及 60 日補正；半年報 2 個月（金管會，原文頁本輪讀不到，取自搜尋摘要）
+- 金控：Q1／Q3 45 日、作業不及 60 日補正；半年報 2 個月（金管會 GL000473 原文頁仍讀不到）
   https://law.fsc.gov.tw/LawContent.aspx?id=GL000473
+  R75（2026-12-25）讀到函令原文：金管銀法字第10110002230號（101/05/18）金控半年報 2 個月、Q1／Q3 45 日、作業不及 60 日補正
+  https://law.banking.gov.tw/Chi/FLAW/FLAWDOC03.aspx?datatype=etype&cnt=6&sdate=20120501&edate=20120531&eadmin=1&recordNo=3
   115Q1 金控 6/1（證交所公告之媒體報導）https://wantrich.chinatimes.com/news/20260511900703-420101
   115Q3 金控 11/30、其他 11/16（證交所）https://accessibility.twse.com.tw/zh/about/news/news/content.html?8a8216d6a19afd9c01a19ba971f80329
 - 上市金融保險業半年報 8/31（證交所 115Q2 公告，取自搜尋摘要）
