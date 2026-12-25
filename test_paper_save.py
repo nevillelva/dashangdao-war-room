@@ -74,6 +74,14 @@ def test_retention_spares_forward_rows_only():
 
 
 
+def test_saved_row_is_never_older_than_cleanup_cutoff():
+    """合併前 main 的清理沒有排除條件，只看 created_at：前瞻列寫入時就把它放在遠未來。"""
+    db = T.DB({})
+    P.save(db, R)
+    assert db.src[P.TABLE][0]["created_at"] == P.KEEP_CREATED_AT and P.KEEP_CREATED_AT > "2100"
+    P.save(db, R)
+    assert db.src[P.TABLE][0]["created_at"] == P.KEEP_CREATED_AT
+
 
 if __name__ == "__main__":
     fs = [f for n, f in sorted(globals().items()) if n.startswith("test_")]

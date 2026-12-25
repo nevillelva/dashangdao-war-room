@@ -21,6 +21,8 @@ def roc_to_iso(s):
 
 def is_closed_row(name, note):
     name, note = str(name or ""), str(note or "")
+    if "交易日" in name:          # 「最後交易日」的說明常提到之後幾天無交易，當天本身照常交易
+        return False
     return "放假" in note or "補假" in note or "無交易" in name or "無交易" in note
 
 

@@ -10,6 +10,26 @@ on:
         required: false
         default: ''
         type: string
+      forward:
+        description: '1＝組三帳當日輸入（需先上傳私有程式並建好私有種子）'
+        required: false
+        default: '0'
+        type: string
+      activation:
+        description: '三帳啟用日（只在首次啟用填寫）'
+        required: false
+        default: ''
+        type: string
+      closed:
+        description: '臨時停市日（颱風假），逗號分隔'
+        required: false
+        default: ''
+        type: string
+      seed:
+        description: '1＝只建一次性私有種子（不做檢討）'
+        required: false
+        default: '0'
+        type: string
       write:
         description: '1＝寫入私有報告；0＝只預覽筆數'
         required: false
@@ -27,7 +47,7 @@ jobs:
   review:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,10 +55,29 @@ jobs:
           python-version: '3.11'
           cache: pip
       - run: pip install -r requirements.txt
-      - run: python test_ledger_stats.py && python test_paper_accounts.py && python test_paper_daily.py && python test_paper_forward.py
-      - run: python paper_daily.py
+      - run: python test_ledger_stats.py && python test_paper_accounts.py && python test_paper_actions.py && python test_paper_daily.py && python test_paper_forward.py && python test_private_code.py && python test_paper_save.py
+      - if: inputs.forward == '1' || inputs.seed == '1'
+        run: python private_code.py test
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+      - if: inputs.seed == '1'
+        run: python private_code.py seed
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          SUPABASE_STORAGE_KEY: ${{ secrets.SUPABASE_STORAGE_KEY }}
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+      - if: inputs.seed != '1'
+        run: python paper_daily.py
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          SUPABASE_STORAGE_KEY: ${{ secrets.SUPABASE_STORAGE_KEY }}
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
           REVIEW_DAY: ${{ inputs.day }}
           REVIEW_WRITE: ${{ inputs.write }}
+          REVIEW_ARCHIVE: ${{ inputs.write }}
+          FORWARD_AUTO: ${{ inputs.forward }}
+          FORWARD_ACTIVATION: ${{ inputs.activation }}
+          FORWARD_CLOSED: ${{ inputs.closed }}

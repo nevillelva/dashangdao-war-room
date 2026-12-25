@@ -66,7 +66,7 @@ def evaluate(key, book):
 
 
 def _compact(book):
-    keep = ("date", "digest", "status", "entries", "exits", "equity", "drawdown", "equity_status")
+    keep = ("date", "digest", "status", "entries", "exits", "equity", "drawdown", "equity_status", "alerts")
     return {**book, "days": [{k: d[k] for k in keep if k in d} for d in book["days"]]}
 
 

@@ -19,6 +19,7 @@ import ledger_stats as ls
 
 TZ = timezone(timedelta(hours=8))
 TABLE, PREFIX = "ui_selftest_reports", "paper_daily:"     # 私有表；策略結果不寫 system_config
+KEEP_CREATED_AT = "2126-01-01T00:00:00+00:00"   # main 的清理只看 created_at（45 天）；前瞻列寫在遠未來，實際存檔時間見 report
 CUTOFF = "23:00"          # 當日檢討的資料截止（台北）
 US_MAX_AGE_H = 100         # 美股資料最舊容許（涵蓋週末加一天假日）
 NEWS_DAYS = 3
@@ -506,7 +507,7 @@ def save(sb, report, run_id=""):
     day = date.fromisoformat(report["日期"]).isoformat()
     json.dumps(report, allow_nan=False)
     key = PREFIX + day
-    row = {"run_id": str(run_id), "summary": key, "report": report}
+    row = {"run_id": str(run_id), "summary": key, "report": report, "created_at": KEEP_CREATED_AT}
     ids = _ids(sb, key)
     if ids:
         sb.table("ui_selftest_reports").update(row).eq("id", ids[0]).execute()
@@ -627,7 +628,8 @@ def main():
     """手動執行入口。公開日誌只印日期與筆數，不印代號與損益。
 
     REVIEW_WRITE=1 才寫入私有表；否則唯讀預覽（REVIEW_OUT 可指定把報告存成本機檔）。
-    FORWARD_INPUT＝當日訊號／行情輸入 JSON（私有產生器提供）；FORWARD_ACTIVATION＝三帳啟用日（只在首次啟用需要）。
+    FORWARD_AUTO=1 由私有模組（private_code 載入）抓行情、驗證並組當日輸入，或用 FORWARD_INPUT 指定 JSON 檔；
+    FORWARD_ACTIVATION＝三帳啟用日（只在首次啟用需要）；FORWARD_CLOSED＝臨時停市日（逗號分隔）。
     REVIEW_ARCHIVE=1 另存一份到私有 Storage（45 天清理之外）。
     """
     import os
@@ -653,14 +655,26 @@ def main():
         if not write:
             sb = ReadOnly(sb)
         r = collect(sb, day)
-        day_input = None
+        day_input, input_error = None, None
         if env("FORWARD_INPUT"):
             with open(env("FORWARD_INPUT"), encoding="utf-8") as f:
                 day_input = json.load(f)
-        r["前瞻"] = forward_section(sb, day, day_input, env("FORWARD_ACTIVATION") or None, today, closed)
+        elif env("FORWARD_AUTO") == "1":
+            import db_archive
+            import private_code
+            private_code.load(sb, private_code.PIN)
+            import paper_inputs
+            try:
+                day_input = paper_inputs.from_sources(sb, day, db_archive.storage_from_env(),
+                                                      token=env("FINMIND_TOKEN").split(",")[0], closed=closed)
+            except paper_inputs.InputError as e:
+                input_error = str(e)                      # 原因只含檔數與日期，不含代號
+                print(f"前瞻輸入驗證不過：{input_error}")
+        activation = None if input_error else env("FORWARD_ACTIVATION") or None   # 輸入驗不過就不登記啟用日
+        r["前瞻"] = forward_section(sb, day, day_input, activation, today, closed)
         if day_input is None and r["大盤"]["漲跌%"] is None and not r["當日彙總"]["平倉筆數"] and not any(x["狀態"] == "進場" for x in r["交易"]):
             print("當日無確認收盤也無交易異動，不寫入")
-            return 0
+            return 2 if input_error else 0
         if env("REVIEW_OUT"):
             with open(env("REVIEW_OUT"), "w", encoding="utf-8") as f:
                 json.dump(r, f, ensure_ascii=False, indent=1)
@@ -673,7 +687,10 @@ def main():
         print(f"每日檢討失敗：{type(e).__name__}")
         return 1
     print(f"每日檢討 {day}｜交易 {len(r['交易'])}｜掛單 {len(r['次日掛單'])}｜缺漏 {len(r['缺漏'])}｜前瞻 {r['前瞻']['狀態']}｜{'已寫入' if write else '預覽未寫入'}")
-    return 2 if r["前瞻"]["狀態"] == "拒絕推進" else 0
+    frozen = len(((r["前瞻"].get("當日") or {}).get("base") or {}).get("alerts") or [])
+    if frozen:
+        print(f"警示：原版帳 {frozen} 筆持倉因公司行動凍結，需查證")
+    return 2 if r["前瞻"]["狀態"] == "拒絕推進" or input_error else 0
 
 
 if __name__ == "__main__":

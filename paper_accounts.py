@@ -11,6 +11,9 @@
 純函式狀態機：advance(book, day) 只吃「當日」一天的輸入與 JSON 可序列化的帳本，所以沒有管道看到未來資料。
   · 同日同資料重跑 → 帳本不變；同日資料變了或回頭補舊日 → ReplayNeeded（須從封存點重播，不默默覆寫）。
   · 持倉缺當日價 → 當日權益與回撤為 None（不用前日價冒充），持有天數不推進。
+  · 公司行動：day["actions"]={代號: {factor, reason, resolve}}；factor＝行動日參考價／前收（此時 prev_close 須已是調整後參考價），
+    持倉成本（停損停利基準）乘上 factor。factor 不明，或開盤相對前收超出漲跌幅限制 → 該持倉凍結：不判出場、不推進天數、
+    不估值（權益 None）並列入 alerts，直到帶 resolve 的 factor 到來。
   · 整批行情不足 min_coverage → 不推進，掛單保留，待資料到齊再跑同一天。
 """
 import copy
@@ -25,6 +28,7 @@ from sector_map import SMALL_NAME
 SCHEMA = 1
 COST = .00585                    # 與 backtest_rules.COST_ROUND_TRIP 相同
 CAPITAL, NOTIONAL, SLOTS, MAX_NEW, COOLDOWN, SECTOR_CAP, OLD_TOP = 2_000_000, 100_000, 20, 3, 32, 3, 10
+GAP_LIMIT = .11                  # 台股漲跌幅 ±10%（留 1% 進位容差）；超出者必有公司行動或資料錯誤
 RULES = ("chuan", "pullback", "revq", "oldpx")
 RULE_ZH = {"chuan": "穿山惡龍", "pullback": "爆量回檔", "revq": "營收動能", "oldpx": "舊評分修復版"}
 _BASE_EXIT = {"chuan": [.12, .15, 20], "pullback": [.12, .15, 20], "revq": [.12, .15, 20], "oldpx": [.12, .10, 20]}
@@ -130,7 +134,7 @@ def advance(book, day, min_coverage=.7):
     st, cfg = out["state"], out["config"]
     bars, prev, sector = day["bars"], day.get("prev_close") or {}, day.get("sector") or {}
     expected = day.get("expected") or []
-    base = {"date": d, "digest": dig, "status": "已推進", "entries": [], "exits": [], "orders": [], "rejects": [], "missing": []}
+    base = {"date": d, "digest": dig, "status": "已推進", "entries": [], "exits": [], "orders": [], "rejects": [], "missing": [], "alerts": []}
     if not bars or len(bars) < min_coverage * len(expected):
         out["days"].append({**base, "status": "資料未到齊，未推進", "coverage": [len(bars), len(expected)], "equity": None, "drawdown": None,
                             "equity_status": "缺價未估值", "realized": st["realized"], "held": len(st["holds"]), "by_rule": {}})
@@ -142,6 +146,22 @@ def advance(book, day, min_coverage=.7):
     def reject(p, why, stage):
         base["rejects"].append({"symbol": p["symbol"], "rule": p["rule"], "signal": p.get("signal", d), "reason": why, "stage": stage})
 
+    # 0) 公司行動：只調整既有持倉（今天開盤才進場的掛單本來就是行動後價格）
+    actions = day.get("actions") or {}
+    for x in st["holds"]:
+        s, v, a = x["symbol"], bars.get(x["symbol"]), actions.get(x["symbol"])
+        if a:
+            f = a.get("factor")
+            if f and isfinite(f) and f > 0:
+                x["price"] *= f
+                if a.get("resolve"):
+                    x.pop("frozen", None)
+            else:
+                x["frozen"] = a.get("reason") or "公司行動比率不明"
+        if not x.get("frozen") and v and s in prev and abs(v[0] / prev[s] - 1) > GAP_LIMIT:
+            x["frozen"] = "開盤相對前收超出漲跌幅限制，疑似公司行動"
+        if x.get("frozen"):
+            base["alerts"].append({"symbol": s, "reason": x["frozen"]})
     # 1) 前一日掛單 → 今日開盤
     holds = {h["symbol"]: h for h in st["holds"]}
     for p in st["pending"]:
@@ -166,6 +186,8 @@ def advance(book, day, min_coverage=.7):
         if v is None:
             base["missing"].append(s)
             continue
+        if x.get("frozen"):
+            continue
         o, h, l, c = v
         res = (o / x["price"] - 1, x["defer"]) if x["defer"] else exit_bar(x["k"], o, h, l, c, x["price"], x["tp"], x["sl"], x["hold"])
         locked = s in prev and h == l and c <= prev[s] * .905
@@ -182,7 +204,7 @@ def advance(book, day, min_coverage=.7):
         x["k"] += 1
         x["last"] = [d, c]
     st["closed"] = st["closed"][-200:]
-    unreal = {s: NOTIONAL * (bars[s][3] / x["price"] - 1 - COST) for s, x in holds.items() if s in bars}
+    unreal = {s: NOTIONAL * (bars[s][3] / x["price"] - 1 - COST) for s, x in holds.items() if s in bars and not x.get("frozen")}
     if len(unreal) == len(holds):
         eq = CAPITAL + st["realized"] + sum(unreal.values())
         st["peak"] = max(st["peak"], eq)
