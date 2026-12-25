@@ -825,7 +825,10 @@ def render_etf_tab(sb):
     price_map = {m["symbol"]: m.get("last_price") for m in master}
     name_map = {m["symbol"]: (m.get("name") or "") for m in master}
     last_upd = max((str(m.get("price_date") or "") for m in master), default="")
-    st.caption(f"資料更新：現價 {last_upd or '—'}｜ETF {len(master)} 檔、配息事件 {len(events)} 筆。"
+    _n_old = E.stale_price_count(master)
+    if _n_old:
+        st.warning(f"有 {_n_old} 檔 ETF 的現價日期比最新日早超過 7 天（現價來源未更新），以這些現價算出的張數與殖利率僅供參考。")
+    st.caption(f"資料更新：現價（最新一檔） {last_upd or '—'}｜ETF {len(master)} 檔、配息事件 {len(events)} 筆。"
                "配息為「過去實際配息」推算，**不代表未來會配相同金額**；發放日若資料源沒提供，以該檔歷史「除息→發放」天數中位數估算（標示「估」）。")
 
     # 【P3｜2026-10-12】貼上公告：老闆手動複製，系統解析＋核對事件表後才寫入（不自動抓取網頁）

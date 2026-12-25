@@ -89,7 +89,7 @@ def _num(x):
 def _active_master(sb):
     out, off = [], 0
     while True:
-        r = sb.table("etf_master").select("symbol,last_price,price_date,active").range(off, off + 999).execute()
+        r = sb.table("etf_master").select("symbol,market,last_price,price_date,active").range(off, off + 999).execute()
         rows = r.data or []
         out += rows
         if len(rows) < 1000:
@@ -183,6 +183,14 @@ def should_skip(sym, master_row, corp, nodata, today):
     return ""
 
 
+def _why_unverified(summ):
+    """目前唯一成因：etf_master 現價日早於本次抓到的第一筆（現價來源沒更新），沒有同日或更早的價可比。"""
+    if not summ["unverified"]:
+        return ""
+    by = "、".join(f"{ {'twse': '上市', 'tpex': '上櫃'}.get(k, k)} {v}" for k, v in sorted(summ["unverified_by_market"].items()))
+    return f"（etf_master 現價日早於抓取資料：{by}；最舊現價日 {summ['unverified_oldest']}）"
+
+
 def run_price_sync(sb, fetch, today=None, sleep=None, masters=None, corp=None):
     """fetch(url, params) -> payload dict（含 data 列表）。回傳 (msg, summary)。"""
     import time as _t
@@ -193,6 +201,7 @@ def run_price_sync(sb, fetch, today=None, sleep=None, masters=None, corp=None):
     corp = corp if corp is not None else _cfg_get(sb, CORP_KEY, {})
     masters = masters if masters is not None else _active_master(sb)
     summ = {"symbols": len(masters), "synced": 0, "rows_written": 0, "rejected": [], "errors": 0, "unverified": 0,
+            "unverified_by_market": {}, "unverified_oldest": "", "no_master_price": 0,
             "no_data": 0, "skipped_delisted": 0, "skipped_no_data": 0, "stopped_early": False}
     consec_fail = 0
     for m in masters:
@@ -226,8 +235,14 @@ def run_price_sync(sb, fetch, today=None, sleep=None, masters=None, corp=None):
         if problems:
             summ["rejected"] += problems
         elif rows:
-            if m.get("last_price") not in (None, "", 0) and ref_close(rows, m.get("price_date")) is None:
+            if m.get("last_price") in (None, "", 0):
+                summ["no_master_price"] += 1
+            elif ref_close(rows, m.get("price_date")) is None:
                 summ["unverified"] += 1
+                mk = str(m.get("market") or "?")
+                summ["unverified_by_market"][mk] = summ["unverified_by_market"].get(mk, 0) + 1
+                pd_ = str(m.get("price_date"))[:10]
+                summ["unverified_oldest"] = min(summ["unverified_oldest"] or pd_, pd_)
             _upsert_rows(sb, sym, rows, "finmind")
             state[sym] = rows[-1][0]
             nodata.pop(sym, None)
@@ -238,7 +253,7 @@ def run_price_sync(sb, fetch, today=None, sleep=None, masters=None, corp=None):
     _cfg_set(sb, NODATA_KEY, nodata)
     msg = (f"股價：ETF {summ['symbols']} 檔、寫入 {summ['synced']} 檔共 {summ['rows_written']} 筆；"
            f"跳過下市 {summ['skipped_delisted']}、跳過近期無資料 {summ['skipped_no_data']}、新確認無資料 {summ['no_data']}；"
-           f"未能交叉比對 {summ['unverified']}；退回 {len(summ['rejected'])} 項、錯誤 {summ['errors']}"
+           f"未能交叉比對 {summ['unverified']}{_why_unverified(summ)}、無現價可比 {summ['no_master_price']}；退回 {len(summ['rejected'])} 項、錯誤 {summ['errors']}"
            + ("；連續失敗已提早停止" if summ["stopped_early"] else ""))
     if summ["rejected"]:
         msg += "｜" + "；".join(summ["rejected"][:3])

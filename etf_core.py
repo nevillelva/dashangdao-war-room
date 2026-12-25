@@ -1050,3 +1050,16 @@ def ratio_provenance(ledger, symbol, master_val=None, bond_rule=False):
     if bond_rule:
         return {"label": "推定（債券口徑）", "ex_date": "", "source": "稅費設定勾選：債券ETF 視為海外所得"}
     return {"label": "預設占比", "ex_date": "", "source": ""}
+
+
+def stale_price_count(master, days=7):
+    """現價日落後全表最新現價日超過 days 天的檔數（這些現價不是最新，畫面要講）。"""
+    ds = []
+    for m in master or []:
+        if m.get("last_price") in (None, ""):
+            continue
+        try:
+            ds.append(dt.date.fromisoformat(str(m.get("price_date"))[:10]))
+        except ValueError:
+            continue
+    return sum(1 for d in ds if (max(ds) - d).days > days) if ds else 0
