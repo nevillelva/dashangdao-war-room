@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 """三帳前瞻紀錄測試（全部合成資料）。直接執行：python3 test_paper_forward.py"""
 import json
+import gzip
 import sys
 
 import paper_accounts as A
@@ -129,6 +130,18 @@ def test_archive_readback():
     assert r["path"].startswith("paper_daily/" + D[0]) and r["path"] in st.objects and st.bucket_created
     st.corrupt_get = True
     raises(lambda: F.archive(st, P.load_report(db, D[0])), RuntimeError)
+
+
+def test_restore_from_archive_verifies_and_round_trips():
+    from fake_supabase_for_tests import FakeStorage
+    db, st = fresh(), FakeStorage()
+    step(db, D[0], activation=D[0])
+    report = P.load_report(db, D[0])
+    path = F.archive(st, report)["path"]
+    assert F.restore(st, path) == report
+    raises(lambda: F.restore(st, path + "x"), RuntimeError)                      # 不存在
+    st.objects[path] = gzip.compress(b'{"\u65e5\u671f": "2000-01-01"}')        # 內容被換掉
+    raises(lambda: F.restore(st, path), RuntimeError)
 
 
 def test_refused_forward_does_not_block_review_or_erase_books():
