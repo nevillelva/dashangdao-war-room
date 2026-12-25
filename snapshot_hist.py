@@ -2,7 +2,7 @@
 
 用途：補官方 OpenAPI 已換日的缺口（如 2026-12-02）。FinMind 免費方案限非商業使用、不得再散布原始資料、
 需標示來源「FinMind」（https://finmind.github.io/Pricing/）；免費註冊會員 600 次／小時。
-控制列（bt_dataset set_name=r74_hist_control part=0）由主代理以 SQL 寫入：{date, prev_date, listed[], otc[], suffix?}。
+控制列（bt_dataset set_name=r74_hist_control part=0）由主代理以 SQL 寫入：{date, prev_date, listed[], otc[], suffix?, recheck?}。
 暫存：set_name=r74_hist_<date>、part=代號、meta=該檔該日驗證結果；只插入缺的，可分批續跑。
 暫存 → 正式表另用驗證 SQL，本模組不做。公開日誌只有數量。
 """
@@ -63,8 +63,10 @@ def judge(rows, sym, date, prev_date):
     prev = sorted((x["date"], _num(x.get("close"))) for x in rows
                   if x["date"] < date and (_num(x.get("close")) or 0) > 0)
     prev_close_date, prev_close = prev[-1] if prev else (None, None)
+    prev_bar = next((x for x in rows if x["date"] == prev_close_date), {})
     fields = {"open": o, "high": h, "low": lo, "close": c, "volume": int(vol), "value": int(val),
-              "prev_close": prev_close, "prev_close_date": prev_close_date}
+              "prev_close": prev_close, "prev_close_date": prev_close_date,
+              "prev_volume": _num(prev_bar.get("Trading_Volume")), "prev_value": _num(prev_bar.get("Trading_money"))}
     state = "flag_move" if prev_close and abs(c / prev_close - 1) > MAX_MOVE else "ok"
     return state, fields
 
@@ -83,6 +85,8 @@ def run(sb, http_get, dry=True, max_requests=MAX_REQUESTS, interval=INTERVAL, sa
                                                   .eq("trade_date", date).order("symbol")) if r.get("close_price")}
     have_otc = {str(r["symbol"]) for r in _all(lambda: sb.table("official_open_data").select("symbol")
                                                .eq("dataset", "close_otc").eq("data_date", date).order("symbol"))}
+    if meta.get("recheck"):      # 【R75】對帳重抓：已有資料者也抓（仍只寫私有暫存）
+        have_listed, have_otc = set(), set()
     todo = [(s, m) for m, have in (("listed", have_listed), ("otc", have_otc))
             for s in map(str, meta.get(m) or []) if s.isdigit() and s not in have and int(s) not in done]
     res = {"status": "dry" if dry else "complete", "date": date, "targets": len(todo), "requests": 0, "valid": 0,

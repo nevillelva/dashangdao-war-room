@@ -159,6 +159,15 @@ d = db()
 r = sh.run(SB(d), http(bars={"1101": [bar("1101", "2026-11-30"), bar("1101", D)]}), dry=False, sleep=nosleep, max_requests=1)
 check("超出控制區間的列仍拒收", r["bad"] == 1 and not staged(d))
 
+# 對帳重抓：recheck=True 時不跳過已有收盤者，並帶回前一日成交量值（一次請求兩天）
+d = db()
+d["bt_dataset"][0]["meta"].update({"recheck": True, "suffix": "_value", "otc": []})
+r = sh.run(SB(d), http(), dry=False, sleep=nosleep)
+s = {x["meta"]["symbol"]: x["meta"] for x in d["bt_dataset"] if x["set_name"] == sh.SET_PREFIX + D + "_value"}
+check("recheck：已有收盤的 1103 也抓", r["targets"] == 3 and "1103" in s)
+check("帶回前一日成交量與成交值", s["1101"]["prev_volume"] == 2000 and s["1101"]["prev_value"] == 200000
+      and s["1101"]["value"] == 202000)
+
 # 排程接線
 here = os.path.dirname(os.path.abspath(__file__))
 yml = open(os.path.join(here, ".github/workflows/system_scheduler.yml"), encoding="utf-8").read()
