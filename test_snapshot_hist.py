@@ -141,6 +141,24 @@ check("缺控制列：拒絕", sh.run(SB({}), http(), sleep=nosleep)["status"] =
 check("公開摘要不含代號與價格", all(k in ("status", "date", "targets", "requests", "valid", "written", "no_trade", "bad",
                                      "flagged", "missing", "remaining") for k in r))
 
+# 回看區間（前一日無成交 → 用區間內最近一個有成交的收盤當前收），另存不同暫存集
+d = db({"bt_dataset": [{"set_name": sh.CONTROL_SET, "part": 0, "payload": "",
+                        "meta": {"date": D, "prev_date": "2026-11-20", "listed": ["1101"], "otc": ["3001"], "suffix": "_lookback"}}],
+        "twse_market_snapshot": []})
+d["bt_dataset"].append({"set_name": sh.SET_PREFIX + D, "part": 1101, "payload": "", "meta": {}})
+r = sh.run(SB(d), http(bars={
+    "1101": [bar("1101", "2026-11-24", 90.0), bar("1101", "2026-11-27", 95.0),
+             bar("1101", P, 0.0, Trading_Volume=0, Trading_money=0), bar("1101", D, 101.0)],
+    "3001": [bar("3001", D, 101.0)]}), dry=False, sleep=nosleep)
+s = {x["meta"]["symbol"]: x["meta"] for x in d["bt_dataset"] if x["set_name"] == sh.SET_PREFIX + D + "_lookback"}
+check("回看：前收＝區間內最近有成交收盤（含日期）", s["1101"]["prev_close"] == 95.0 and s["1101"]["prev_close_date"] == "2026-11-27"
+      and s["1101"]["state"] == "ok")
+check("回看：區間內都沒有前收仍是 None", s["3001"]["prev_close"] is None)
+check("回看：不被原暫存集擋住、目標日不變", r["status"] == "complete" and r["written"] == 2 and s["1101"]["date"] == D)
+d = db()
+r = sh.run(SB(d), http(bars={"1101": [bar("1101", "2026-11-30"), bar("1101", D)]}), dry=False, sleep=nosleep, max_requests=1)
+check("超出控制區間的列仍拒收", r["bad"] == 1 and not staged(d))
+
 # 排程接線
 here = os.path.dirname(os.path.abspath(__file__))
 yml = open(os.path.join(here, ".github/workflows/system_scheduler.yml"), encoding="utf-8").read()
