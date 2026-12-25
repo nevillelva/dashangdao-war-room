@@ -173,7 +173,7 @@ mode = block(inputs, "tpex_close_mode")
 check("yml：有 tpex_close_mode 輸入、choice、預設 dry",
       "type: choice" in mode and re.search(r"default:\s*'dry'", mode) is not None
       and re.findall(r"^\s*-\s*(\w+)\s*$", mode, re.M) == ["dry", "write"])
-expr = re.search(r"^\s*TPEX_CLOSE_DRY:\s*\$\{\{(.+?)\}\}\s*$", block(yml, "env"), re.M)
+expr = re.search(r"^\s*TPEX_CLOSE_DRY:\s*\$\{\{(.+?)\}\}\s*$", yml, re.M)
 m = re.fullmatch(r"\s*github\.event\.inputs\.tpex_close_mode\s*(==|!=)\s*'(\w+)'\s*&&\s*'(\d)'\s*\|\|\s*'(\d)'\s*",
                  expr.group(1) if expr else "")
 
