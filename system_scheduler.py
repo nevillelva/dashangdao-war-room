@@ -8147,21 +8147,50 @@ def _premarket_dry_report(sb, run_id, out):
         print(f"[{run_id}] 寫入 dry-run 報告失敗：{type(e).__name__}")
 
 
-def _check_snapshot_price(sb, res, tag="", alert=False):
+def _twse_openapi_get(url):
+    """證交所 OpenAPI GET → list。非 200 丟例外，不重試。"""
+    import requests as _rq
+    import twse_openapi as _to
+    r = _rq.get(url, headers={"Accept": "application/json"}, timeout=45)
+    r.raise_for_status()
+    return _to.loads_lenient(r.text)
+
+
+def _listed_population(date_iso, day_rows):
+    """當日上市母體：日成交資料是該日就用它（含明確無成交者），否則公司基本資料＋終止上市清單；都取不到回 None。"""
+    import close_backfill as _cb
+    pop = _cb.population_from_day_rows(day_rows, date_iso)
+    if pop:
+        return pop
+    try:
+        return _cb.population_from_company(_twse_openapi_get(_cb.COMPANY_URL), _twse_openapi_get(_cb.DELIST_URL), date_iso)
+    except Exception as e:  # noqa: BLE001
+        print(f"[上市母體] 取得失敗：{type(e).__name__}")
+        return None
+
+
+def _check_snapshot_price(sb, res, tag="", alert=False, day_rows=None):
     """【R71】確認「前一個交易日」的收盤價真的到齊，留 system_run_log；alert=True（當天最後一次重試）仍缺才推播。
-    只讀快照、只寫執行紀錄；失敗不影響主流程。"""
+    【R73】分母用當日上市母體；取不到母體記「未知」（warning），不算成功。只讀快照、只寫執行紀錄；失敗不影響主流程。"""
     try:
         import close_backfill as _cb
         now = datetime.now(TAIPEI_TZ)
         prev = _prev_trading_day(now.date())
         if not prev:
             return None
-        cov = _cb.coverage(sb, prev.strftime("%Y-%m-%d"))
-        note = f"{cov['date']} 收盤價 {cov['priced']}/{cov['total']} 檔；回補{tag}={res.get('status')}（來源日期 {res.get('date', '-')}）"
+        d = prev.strftime("%Y-%m-%d")
+        cov = _cb.coverage(sb, d, population=_listed_population(d, day_rows))
+        if cov["total"] is None:
+            body = f"{d} 收盤價有值 {cov['priced']} 檔，上市母體取不到、覆蓋率未知"
+        else:
+            body = f"{d} 收盤價 {cov['priced']}/{cov['total']} 檔（上市母體扣除無成交 {cov['no_trade']} 檔）"
+        absent = f"，缺列 {res['rows_absent']} 檔" if res.get("rows_absent") else ""
+        note = f"{body}；回補{tag}={res.get('status')}{absent}（來源日期 {res.get('date', '-')}）"
         _log_stage_run(sb, "close_backfill", now.strftime("%Y-%m-%d"), cov["priced"], res.get("written") or 0,
                        "normal" if cov["ok"] else "warning", note)
         if alert and not cov["ok"]:
-            notify_telegram(f"⚠️ 前一交易日收盤價未到齊：{note}。需要前一日收盤價的項目今天會改用更早的資料，請留意。")
+            head = "無法確認前一交易日收盤價是否到齊" if cov["ok"] is None else "前一交易日收盤價未到齊"
+            notify_telegram(f"⚠️ {head}：{note}。需要前一日收盤價的項目今天可能改用更早的資料，請留意。")
         return cov
     except Exception as e:  # noqa: BLE001
         print(f"[收盤價到齊檢查{tag}] 失敗（不影響主流程）：{type(e).__name__}")
@@ -8171,15 +8200,13 @@ def _check_snapshot_price(sb, res, tag="", alert=False):
 def run_close_backfill(sb, tag="", alert=False):
     """【2026-10-14】收盤價回補（見 close_backfill.py）。證交所 OpenAPI 只有最新交易日，22:00 選股同步時常常還沒更新，
     所以在多個時點（早盤、選股前）補寫「最新資料日」缺的收盤價。任何失敗只記一行，不影響主流程。"""
+    got = {}
     try:
         import close_backfill as _cb
-        import requests as _rq
 
         def _fetch():
-            r = _rq.get("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL", headers={"Accept": "application/json"}, timeout=45)
-            r.raise_for_status()
-            import twse_openapi as _to
-            return _to.loads_lenient(r.text)
+            got["rows"] = _twse_openapi_get("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL")
+            return got["rows"]
 
         def _td(iso):
             return is_trading_day(datetime.strptime(iso, "%Y-%m-%d").replace(tzinfo=TAIPEI_TZ))
@@ -8190,7 +8217,7 @@ def run_close_backfill(sb, tag="", alert=False):
     except Exception as e:  # noqa: BLE001
         print(f"[收盤價回補{tag}] 失敗（不影響主流程）：{type(e).__name__}")
         res = {"status": "error"}
-    _check_snapshot_price(sb, res, tag, alert)
+    _check_snapshot_price(sb, res, tag, alert, got.get("rows"))
     return res
 
 

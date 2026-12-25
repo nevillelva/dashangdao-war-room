@@ -122,10 +122,58 @@ def api(roc="1151223", syms=SYMS):
     return [{"Date": roc, "Code": s, "ClosingPrice": "101", "TradeValue": "1000", "TradeVolume": "10"} for s in syms]
 
 
-cov = getattr(cb, "coverage", lambda *_: {})
-check("覆蓋率：全缺＝0、不健康", cov(snap(0), D).get("ratio") == 0 and cov(snap(0), D).get("ok") is False)
-check("覆蓋率：99% ＝健康（少數停牌／無成交屬正常）", cov(snap(990), D).get("ok") is True)
-check("覆蓋率：該日沒有任何列 ＝不健康", cov(SB({"twse_market_snapshot": []}), D).get("ok") is False)
+cov = getattr(cb, "coverage", lambda *_a, **_k: {})
+POP = {"codes": set(SYMS), "no_trade": set(), "source": "test"}
+check("覆蓋率：全缺＝0、不健康", cov(snap(0), D, population=POP).get("ratio") == 0 and cov(snap(0), D, population=POP).get("ok") is False)
+check("覆蓋率：99% ＝健康（少數停牌／無成交屬正常）", cov(snap(990), D, population=POP).get("ok") is True)
+check("覆蓋率：該日沒有任何列 ＝不健康", cov(SB({"twse_market_snapshot": []}), D, population=POP).get("ok") is False)
+
+# ── ③b 【R73】分母＝當日有效上市母體，不是快照現有列數 ──
+SYMS92 = [str(1000 + i) for i in range(1092)]
+POP92 = {"codes": set(SYMS92), "no_trade": set(), "source": "test"}
+
+
+def only(n, syms=SYMS92):
+    return SB({"twse_market_snapshot": [{"trade_date": D, "symbol": s, "close_price": 100.0} for s in syms[:n]]})
+
+
+r = cov(only(157), D, population=POP92)
+check("157/1092：列全部有價仍不健康", r.get("ok") is False and r.get("total") == 1092 and r.get("priced") == 157 and r.get("ratio") == 0.1438)
+r = cov(only(1092), D, population=POP92)
+check("完整：1092/1092 健康", r.get("ok") is True and r.get("ratio") == 1.0)
+r = cov(only(0), D, population=POP92)
+check("0 列：0/1092 不健康", r.get("ok") is False and r.get("ratio") == 0 and r.get("total") == 1092)
+r = cov(only(157), D)
+check("缺母體：未知（不是成功、沒有比例）", r.get("ok") is None and r.get("ratio") is None and r.get("total") is None and r.get("status") == "unknown")
+check("缺母體但一筆價都沒有：確定不健康", cov(only(0), D).get("ok") is False)
+r = cov(only(0), D, population=POP92, is_trading_day=lambda _d: False)
+check("非交易日：不判成功也不判失敗", r.get("ok") is None and r.get("status") == "non_trading")
+r = cov(only(1000), D, population={"codes": set(SYMS92), "no_trade": set(SYMS92[1000:]), "source": "test"})
+check("明確無成交者不列入分母", r.get("ok") is True and r.get("total") == 1000 and r.get("no_trade") == 92)
+r = cov(only(1092), D, population={"codes": set(SYMS92[:1000]), "no_trade": set(), "source": "test"})
+check("母體外（已下市）的列不灌進分子", r.get("priced") == 1000 and r.get("ratio") == 1.0)
+
+dayrows = [{"Date": "1151223", "Code": s, "ClosingPrice": "" if i < 3 else "10"} for i, s in enumerate(SYMS92)]
+dayrows += [{"Date": "1151223", "Code": "0050", "ClosingPrice": "10"}]
+pfd = getattr(cb, "population_from_day_rows", lambda *_: None)
+p = pfd(dayrows, D) or {}
+check("日成交母體：普通股全列入、空收盤＝無成交", len(p.get("codes", ())) == 1092 and len(p.get("no_trade", ())) == 3)
+check("日成交母體：日期不是當日 → 無母體", pfd(dayrows, P) is None)
+check("日成交母體：筆數異常少 → 無母體（不可拿來當分母）", pfd(dayrows[:157], D) is None)
+pfc = getattr(cb, "population_from_company", lambda *_: None)
+comp = [{"公司代號": s, "上市日期": "20000101"} for s in SYMS92] + [{"公司代號": "9999", "上市日期": "20261224"}]
+delist = [{"DelistingDate": "115/12/24", "Code": "8001"}, {"DelistingDate": "115/12/23", "Code": "8002"},
+          {"DelistingDate": "090/01/20", "Code": "8003"}]
+p = pfc(comp, delist, D) or {}
+codes = p.get("codes", set())
+check("基本資料母體：當日後才上市者排除", "9999" not in codes and len(codes) == 1093)
+check("基本資料母體：當日之後下市者仍算、當日已下市者排除", "8001" in codes and "8002" not in codes and "8003" not in codes)
+check("基本資料母體：任一來源空／壞 → 無母體", pfc([], delist, D) is None and pfc(comp, [], D) is None and pfc(dayrows, delist, D) is None)
+
+sb = only(157)
+res = cb.backfill_latest(sb, lambda: api(syms=SYMS92), "2026-12-24", lambda _d: True)
+check("現有列都有價但缺 935 列：不得回報 already_ok", res["status"] == "rows_absent" and res.get("rows_absent") == 935)
+check("缺列時不寫入、不憑空新增", len(sb.db["twse_market_snapshot"]) == 157)
 sb = snap(995)
 res = cb.backfill_latest(sb, lambda: api(syms=SYMS[:995]), "2026-12-24", lambda _d: True)
 check("沒有可補的列（只剩無成交）→ already_ok，不得回報 filled 寫入 0", res["status"] == "already_ok")
@@ -174,6 +222,30 @@ try:
     log = [r for r in sb.db.get("system_run_log", []) if r["stage"] == "close_backfill"]
     check("API 更新後重試：補齊 1000 檔、紀錄 normal、不推播", res.get("written") == 1000 and log and log[-1]["gate_status"] == "normal" and not sent
           and all(v == 101.0 for v in closes(sb).values()))
+    # 【R73】只有 157/1092 列：紀錄 warning、推播；母體取不到：標示未知、不得記 normal
+    sent.clear()
+    sb = only(157)
+    run(sb, api(syms=SYMS92), alert=True)
+    log = [r for r in sb.db.get("system_run_log", []) if r["stage"] == "close_backfill"]
+    check("157/1092：warning、推播含 157/1092", log and log[-1]["gate_status"] == "warning" and len(sent) == 1 and "157/1092" in sent[0])
+    sent.clear()
+    sb = only(157)
+    run(sb, [], alert=True)
+    log = [r for r in sb.db.get("system_run_log", []) if r["stage"] == "close_backfill"]
+    check("母體取不到：warning、紀錄與推播寫「未知」、不出現 157/157",
+          log and log[-1]["gate_status"] == "warning" and "未知" in log[-1]["note"] and len(sent) == 1 and "無法確認" in sent[0]
+          and "157/157" not in log[-1]["note"])
+    # API 已換到別天 → 改用公司基本資料＋下市清單當母體
+    sent.clear()
+    sb = only(1092)
+    by_url = {"STOCK_DAY_ALL": api("1151224", SYMS92), "t187ap03_L": comp, "suspendListingCsvAndHtml": delist[2:]}
+    g = rq.get
+    rq.get = lambda url, *_a, **_k: Resp(by_url[url.rsplit("/", 1)[-1]])
+    try:
+        cov_res = ss._check_snapshot_price(sb, {"status": "already_ok"}, "-測試", alert=True, day_rows=by_url["STOCK_DAY_ALL"])
+    finally:
+        rq.get = g
+    check("日成交已是別天：用基本資料母體判斷完整", (cov_res or {}).get("ok") is True and cov_res.get("total") == 1092 and not sent)
 finally:
     ss.notify_telegram, ss.is_trading_day, ss._prev_trading_day = orig
 
