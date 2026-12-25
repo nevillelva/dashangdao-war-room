@@ -2,7 +2,7 @@
 
 用途：補官方 OpenAPI 已換日的缺口（如 2026-12-02）。FinMind 免費方案限非商業使用、不得再散布原始資料、
 需標示來源「FinMind」（https://finmind.github.io/Pricing/）；免費註冊會員 600 次／小時。
-控制列（bt_dataset set_name=r74_hist_control part=0）由主代理以 SQL 寫入：{date, prev_date, listed[], otc[]}。
+控制列（bt_dataset set_name=r74_hist_control part=0）由主代理以 SQL 寫入：{date, prev_date, listed[], otc[], suffix?}。
 暫存：set_name=r74_hist_<date>、part=代號、meta=該檔該日驗證結果；只插入缺的，可分批續跑。
 暫存 → 正式表另用驗證 SQL，本模組不做。公開日誌只有數量。
 """
@@ -44,7 +44,7 @@ def judge(rows, sym, date, prev_date):
     """回傳 (state, fields)。state：ok／flag_move／no_trade／bad／missing。"""
     if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
         return "bad", {}
-    if any(str(r.get("stock_id")) != sym or r.get("date") not in (date, prev_date) for r in rows):
+    if any(str(r.get("stock_id")) != sym or not prev_date <= str(r.get("date")) <= date for r in rows):
         return "bad", {}
     day = [r for r in rows if r.get("date") == date]
     if not day:
@@ -59,9 +59,12 @@ def judge(rows, sym, date, prev_date):
         return "bad", {}
     if vol >= 1000 and not lo * 0.98 <= val / vol <= h * 1.02:
         return "bad", {}
-    prev = [_num(x.get("close")) for x in rows if x.get("date") == prev_date]
-    prev_close = prev[0] if prev and prev[0] and prev[0] > 0 else None
-    fields = {"open": o, "high": h, "low": lo, "close": c, "volume": int(vol), "value": int(val), "prev_close": prev_close}
+    # 【R75】前收＝區間內 date 之前最近一個有成交的收盤（區間只有前一交易日時，行為與原本相同）
+    prev = sorted((x["date"], _num(x.get("close"))) for x in rows
+                  if x["date"] < date and (_num(x.get("close")) or 0) > 0)
+    prev_close_date, prev_close = prev[-1] if prev else (None, None)
+    fields = {"open": o, "high": h, "low": lo, "close": c, "volume": int(vol), "value": int(val),
+              "prev_close": prev_close, "prev_close_date": prev_close_date}
     state = "flag_move" if prev_close and abs(c / prev_close - 1) > MAX_MOVE else "ok"
     return state, fields
 
@@ -74,7 +77,7 @@ def run(sb, http_get, dry=True, max_requests=MAX_REQUESTS, interval=INTERVAL, sa
     date, prev_date = meta.get("date"), meta.get("prev_date")
     if not (date and prev_date and prev_date < date):
         return {"status": "no_control"}
-    set_name = SET_PREFIX + date
+    set_name = SET_PREFIX + date + str(meta.get("suffix") or "")   # 回看重查另存，不覆蓋原暫存
     done = {r["part"] for r in _all(lambda: sb.table(TABLE).select("part").eq("set_name", set_name).order("part"))}
     have_listed = {str(r["symbol"]) for r in _all(lambda: sb.table("twse_market_snapshot").select("symbol,close_price")
                                                   .eq("trade_date", date).order("symbol")) if r.get("close_price")}
