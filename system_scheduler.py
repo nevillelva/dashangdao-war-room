@@ -14284,6 +14284,27 @@ def stage_key_usage_monitor(sb):
         print(f"[金鑰異常監控] 寫入system_run_log失敗（不影響監控本身，只是查不到執行紀錄）：{e}")
 
 
+def _fin_health_batch_size():
+    """財報體質每批檔數：FINANCIAL_HEALTH_BATCH_SIZE（手動觸發輸入）；空白或不合法＝預設 20，上限 100（每檔 3 次 FinMind）。"""
+    try:
+        n = int(os.environ.get("FINANCIAL_HEALTH_BATCH_SIZE") or 20)
+    except ValueError:
+        return 20
+    return min(n, 100) if n > 0 else 20
+
+
+def _fin_health_lag(sb, FP, targets):
+    """本批寫入後的落後檔數（只有數量）。範圍外＝表內有、但不在本排程目標，本排程不會更新。"""
+    try:
+        rows = sb.table("financial_health_snapshot").select("symbol, quarter_date").execute().data or []
+    except Exception as e:
+        return f"落後檔數未知（讀取失敗：{type(e).__name__}）"
+    today, scope = datetime.now(TAIPEI_TZ).date(), set(targets)
+    stale = [r["symbol"] for r in rows if FP.status(r.get("quarter_date"), r["symbol"], today)["code"] == "stale"]
+    inside = sum(1 for s in stale if s in scope)
+    return f"範圍內落後{inside}檔、尚無紀錄{len(scope - {r['symbol'] for r in rows})}檔、範圍外落後{len(stale) - inside}檔"
+
+
 def stage_financial_health_scan(sb):
     """
     【R98新增，總指揮官方案二P1：財報體質排程化】
@@ -14325,12 +14346,13 @@ def stage_financial_health_scan(sb):
         _existing = []
 
     remaining = FP.pick_targets(all_symbols, _existing, datetime.now(TAIPEI_TZ).date())
+    _have = {r.get("symbol"): r for r in _existing}
     print(f"[財報體質排程] 目標範圍共{len(all_symbols)}檔，待更新{len(remaining)}檔。")
     if not remaining:
         print("[財報體質排程] 目標範圍內沒有需要更新的，本次不用做事。")
         return
 
-    _batch_size = int(os.environ.get("FINANCIAL_HEALTH_BATCH_SIZE") or "20")
+    _batch_size = _fin_health_batch_size()
     symbols = remaining[:_batch_size]
     print(f"[財報體質排程] 本次處理{len(symbols)}檔（還剩{max(0, len(remaining) - len(symbols))}檔"
           f"留給之後的觸發繼續補）。")
@@ -14344,6 +14366,10 @@ def stage_financial_health_scan(sb):
             # compute_full_signal_for()等既有呼叫端的一致做法。
             fh = fetch_financial_health(code, "")
             if fh is None:
+                _fail += 1
+                continue
+            # 【R74】抓回來沒有季度時不覆蓋既有有季度的值
+            if not fh.get("quarter_date") and (_have.get(code) or {}).get("quarter_date"):
                 _fail += 1
                 continue
             # 【R98續17修復，總指揮官指示方向C融合系統】原本只寫gross_margin/
@@ -14377,6 +14403,8 @@ def stage_financial_health_scan(sb):
         time.sleep(1)  # 跟broker_flows同樣的節流考量，對FinMind客氣一點
 
     print(f"[財報體質排程] 本批完成：{_ok}檔成功、{_fail}檔失敗（本批{len(symbols)}檔）。")
+    _lag = _fin_health_lag(sb, FP, all_symbols)
+    print(f"[財報體質排程] {_lag}")
     try:
         sb.table("system_run_log").insert({
             "run_date": run_date, "stage": "financial_health_scan",
@@ -14386,7 +14414,7 @@ def stage_financial_health_scan(sb):
             # 改用_ok>0判斷是否正常運作。
             "gate_status": "normal" if _ok > 0 else "error",
             "note": f"本季({_this_quarter})財報體質掃描本批：{_ok}成功/{_fail}失敗，"
-                    f"還缺{max(0, len(remaining) - len(symbols))}檔。",
+                    f"還缺{max(0, len(remaining) - len(symbols))}檔。{_lag}。",
         }).execute()
     except Exception as e:
         print(f"[財報體質排程] 寫入log失敗：{e}")

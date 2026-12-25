@@ -8263,9 +8263,10 @@ if nav_section == "情報覆盤":
             _filtered = []
             import fin_period as _fp
             _fp_today = datetime.now(TAIPEI_TZ).date()
-            _n_stale = sum(1 for r in _fh_rows if _fp.status(r.get("quarter_date"), r["symbol"], _fp_today)["code"] == "stale")
+            _n_stale = sum(1 for r in _fh_rows if _fp.status(r.get("quarter_date"), r["symbol"], _fp_today, TW_STOCK_NAMES.get(r["symbol"], ""))["code"] == "stale")
             st.caption(f"法定期限已過、現在應有的最新財報季度：{_fp.required_quarter(_fp_today, '2330')}（一般公司）。"
-                       f"已掃描 {len(_fh_rows)} 檔中 {_n_stale} 檔同步落後（本站尚未更新到該季；個別公司也可能延遲申報）。")
+                       f"已掃描 {len(_fh_rows)} 檔中 {_n_stale} 檔同步落後（本站尚未更新到該季；個別公司也可能延遲申報）。"
+                       "資料來源：FinMind；抓取日見表內欄位，公司公告日本站未取得。")
             for r in _fh_rows:
                 _level = r.get("risk_level")
                 # risk_level為None代表這6個指標全部缺值(compute_financial_
@@ -8290,7 +8291,7 @@ if nav_section == "情報覆盤":
                     "現金流品質": r.get("cash_quality", "—"),
                     "資料季度": r.get("quarter_date") or "—",
                     "抓取日": r.get("scan_date") or "—",
-                    "狀態": _fp.status(r.get("quarter_date"), r["symbol"], _fp_today)["label"],
+                    "狀態": _fp.status(r.get("quarter_date"), r["symbol"], _fp_today, TW_STOCK_NAMES.get(r["symbol"], ""))["label"],
                 })
             if not _filtered:
                 st.info(f"目前系統已掃描範圍內（共{len(_fh_rows)}檔），沒有符合篩選條件的股票。"
@@ -9772,7 +9773,9 @@ if nav_section == "盤中作戰":
                         if _fh.get('quarter_date'):
                             import fin_period as _fp
                             st.caption(f"資料季度：{_fh['quarter_date']}｜"
-                                       + _fp.status(_fh['quarter_date'], code, datetime.now(TAIPEI_TZ).date())["label"])
+                                       + _fp.status(_fh['quarter_date'], code, datetime.now(TAIPEI_TZ).date(),
+                                                    TW_STOCK_NAMES.get(code, ""))["label"]
+                                       + "｜來源 FinMind（公告日未取得）")
                         if _fh.get('cash_quality_note'):
                             st.caption(_fh['cash_quality_note'])
 

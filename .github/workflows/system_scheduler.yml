@@ -232,6 +232,10 @@ on:
         required: false
         default: ''
         type: string
+      financial_health_batch_size:
+        description: 'financial_health_scan 每批檔數（留空＝20，上限 100；每檔 3 次 FinMind）'
+        required: false
+        default: ''
       tpex_close_mode:
         description: '【只給 tpex_close_sync】dry = 乾跑（只抓取與驗證，不寫入上櫃收盤，預設）；write = 實際寫入'
         required: false
@@ -326,6 +330,7 @@ jobs:
           PREMARKET_DRY: ${{ github.event.inputs.premarket_mode == 'dry' && '1' || '' }}
           PREMARKET_FORCE: ${{ github.event.inputs.premarket_mode == 'force' && '1' || '' }}
           BACKFILL_SHARES_BATCH_SIZE: ${{ github.event.inputs.backfill_shares_batch_size }}
+          FINANCIAL_HEALTH_BATCH_SIZE: ${{ github.event.inputs.financial_health_batch_size }}
           BROKER_FLOWS_BATCH_SIZE: 30
           BACKFILL_BS_BATCH_SIZE: 250
           BACKFILL_IS_BATCH_SIZE: 250
