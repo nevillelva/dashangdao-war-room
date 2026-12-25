@@ -1063,3 +1063,14 @@ def stale_price_count(master, days=7):
         except ValueError:
             continue
     return sum(1 for d in ds if (max(ds) - d).days > days) if ds else 0
+
+
+def drop_delisted_prices(master, delisted, today):
+    """終止上市日已到、且現價日不晚於終止日的 ETF：現價清成 None（就地修改），回傳代號清單。"""
+    out = []
+    for m in master or []:
+        end = (delisted or {}).get(m.get("symbol"))
+        if end and m.get("last_price") not in (None, "") and str(m.get("price_date"))[:10] <= str(end) <= today.isoformat():
+            m["last_price"] = None
+            out.append(m["symbol"])
+    return out

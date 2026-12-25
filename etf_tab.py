@@ -822,6 +822,9 @@ def render_etf_tab(sb):
     if not master:
         st.warning("ETF 資料還沒同步。" + ("到 GitHub Actions 手動執行 `system_scheduler`（stage 選 `etf_dividend_sync`），"
                    "之後每個交易日 19:40 會自動更新。" if is_admin() else "系統每個交易日晚間自動更新。"))
+    _gone = E.drop_delisted_prices(master, (_cfg_read(sb, "etf_corp_actions_v1", {}) or {}).get("delisted"), today)
+    if _gone:
+        st.caption(f"{len(_gone)} 檔 ETF 已終止上市（{'、'.join(_gone[:6])}），最後成交價不再當作現價計算。")
     price_map = {m["symbol"]: m.get("last_price") for m in master}
     name_map = {m["symbol"]: (m.get("name") or "") for m in master}
     last_upd = max((str(m.get("price_date") or "") for m in master), default="")
