@@ -8,6 +8,7 @@
 import json
 import os
 import re
+from datetime import date, datetime, timedelta, timezone
 
 import paper_forward as F
 
@@ -141,21 +142,37 @@ def _all_rows(sb, size=50):
 
 
 # ---------------------------------------------------------------- 長期保存與容量
+def _newest(sb, settled, size=20):
+    """由新到舊逐頁取列；整頁都已處理好就停（更舊的在先前執行時已處理），每日讀取量不隨歷史長度增加。"""
+    off = 0
+    while True:
+        rows = sb.table(TABLE).select("summary,report,ledger_rev").like("summary", PREFIX + "%").order("summary", desc=True).range(off, off + size - 1).execute().data or []
+        yield from rows
+        off += len(rows)
+        if len(rows) < size or all(settled(r["report"]) for r in rows):
+            return
+
+
+def _slimmed(report):
+    return bool((report.get("前瞻") or {}).get("帳封存"))
+
+
 def archive_missing(sb, store):
     """把資料庫裡還沒封存的每日報告全部封存並回讀校驗（以資料庫實際內容為準；先前失敗的日子一併補上）。回傳新封存的路徑。"""
     store.ensure_bucket()
-    have, out = {p for p, _ in store.list("paper_daily")}, []
-    for r in _all_rows(sb):
-        if not (r["report"].get("前瞻") or {}).get("帳封存") and F.archive_path(r["report"]) not in have:
-            out.append(F.archive(store, r["report"])["path"])
-    return out
+    have = {p for p, _ in store.list("paper_daily")}
+    done = lambda rep: _slimmed(rep) or F.archive_path(rep) in have
+    todo = [r["report"] for r in _newest(sb, done) if not done(r["report"])]
+    return [F.archive(store, rep)["path"] for rep in reversed(todo)]
 
 
 def slim(sb, store, keep=KEEP_FULL):
     """較舊的列：先封存並回讀一致，再把累積帳本換成封存位置（輸入與當日明細保留）。"""
-    rows = [r for r in _all_rows(sb) if (r["report"].get("前瞻") or {}).get("狀態") == F.ADVANCED]
+    keep = max(keep, KEEP_FULL)
+    adv = lambda rep: (rep.get("前瞻") or {}).get("狀態") == F.ADVANCED
+    rows = [r for r in _newest(sb, lambda rep: _slimmed(rep) or not adv(rep)) if adv(r["report"])]
     done = []
-    for r in rows[:max(0, len(rows) - max(keep, KEEP_FULL))]:
+    for r in reversed(rows[keep:]):
         if not r["report"]["前瞻"].get("帳"):
             continue
         day = r["report"]["日期"]
@@ -166,13 +183,89 @@ def slim(sb, store, keep=KEEP_FULL):
         if out.get("status") != "saved":
             raise LedgerConflict(out.get("reason"), day)
         done.append(day)
-    return {"slimmed": done, "kept_full": len(rows) - len(rows[:max(0, len(rows) - max(keep, KEEP_FULL))])}
+    return {"slimmed": done, "kept_full": min(len(rows), keep)}
+
+
+# ---------------------------------------------------------------- 啟用前檢查（只讀）
+SEED_PATH = "paper_daily/seed-v1.json.gz"
+
+
+def preflight(sb, store, day, has_token=False):
+    """啟用紙上前瞻的先決條件，逐項實查（只讀，不寫任何東西）。回傳 [(項目, 是否備妥, 說明)]；查不到一律算未備妥。"""
+    import base64
+    import gzip
+    import hashlib
+
+    import private_code
+    import tw_calendar
+
+    def guard():
+        base(sb, day)
+        return True, "已安裝"
+
+    def code():
+        rows = sb.table(TABLE).select("report").eq("summary", private_code.PREFIX + private_code.PIN).limit(1).execute().data
+        if not rows:
+            return False, "私有表沒有與 PIN 相符的程式列（需先上傳）"
+        ok = hashlib.sha256(gzip.decompress(base64.b64decode(rows[0]["report"]["gz_b64"]))).hexdigest() == private_code.PIN
+        return ok, "雜湊相符" if ok else "雜湊不符"
+
+    def seed():
+        d = store.get(SEED_PATH)
+        return bool(d), f"{len(d)} bytes" if d else "尚未建種子"
+
+    def calendar():
+        nxt = F.next_trading_day(day, tw_calendar.CLOSED)
+        return day not in tw_calendar.CLOSED and date.fromisoformat(day).weekday() < 5, f"涵蓋到 {max(tw_calendar.CLOSED_YEARS)} 年；下一交易日 {nxt}"
+
+    def chips():
+        meta = sb.table("bt_dataset").select("meta").eq("set_name", "r62_backfill_control").limit(1).execute().data
+        pool = sorted(set(((meta or [{}])[0].get("meta") or {}).get("symbols") or []))
+        got = sb.table("inst_holding").select("symbol").eq("date", day).in_("symbol", pool).limit(1000).execute().data if pool else []
+        return bool(pool) and len(got) >= .9 * len(pool), f"{day} 母體法人 {len(got)}/{len(pool)} 檔（下限 90%）"
+
+    def prices():
+        n = sum(bool(r.get("close_price")) for r in sb.table("twse_market_snapshot").select("close_price").eq("trade_date", day).order("symbol").limit(1000).execute().data or [])
+        return n >= 700, f"{day} 有收盤價 {n}{'+' if n == 1000 else ''} 檔"
+
+    def actions():
+        r = sb.table("official_open_data").select("data_date").eq("dataset", "exdiv_upcoming").gt("data_date", day).limit(1).execute().data
+        return bool(r), "預告表含未來事件" if r else "除權息預告沒有未來事件，視為同步停止"
+
+    def token():
+        return bool(has_token), "已設定" if has_token else "缺 FINMIND_TOKEN（建種子必要；行情備援也需要）"
+
+    out = []
+    for name, f in (("資料庫併發保護", guard), ("私有程式", code), ("私有種子", seed), ("休市日曆", calendar), ("當日法人", chips), ("當日行情", prices), ("除權息預告", actions), ("FinMind 憑證", token)):
+        try:
+            ok, why = f()
+        except LedgerError as e:
+            ok, why = False, str(e)
+        except Exception as e:  # noqa: BLE001
+            ok, why = False, f"查詢失敗：{type(e).__name__}"
+        out.append((name, ok, why))
+    return out
 
 
 def main(argv):
-    """status ｜ restore 封存路徑 ｜ restore-chain [最後一日封存路徑] ｜ slim。會寫入的指令需 LEDGER_WRITE=1。日誌只印日期與數量。"""
+    """preflight [日期] ｜ status ｜ restore 封存路徑 ｜ restore-chain [最後一日封存路徑] ｜ slim。會寫入的指令需 LEDGER_WRITE=1。日誌只印日期與數量。"""
+    if argv[:1] == ["preflight"] and len(argv) <= 2:
+        try:
+            import db_archive
+            from supabase import create_client
+            sb = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_KEY"])
+            day = date.fromisoformat(argv[1]).isoformat() if argv[1:] else datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+            res = preflight(sb, db_archive.storage_from_env(), day, bool(os.environ.get("FINMIND_TOKEN", "").strip()))
+        except Exception as e:  # noqa: BLE001
+            print(f"啟用前檢查失敗：{type(e).__name__}")
+            return 1
+        for name, ok, why in res:
+            print(("備妥　" if ok else "未備妥"), name, "｜", why)
+        n = sum(not ok for _, ok, _ in res)
+        print("可以啟用" if not n else f"尚有 {n} 項未備妥，不可啟用")
+        return 0 if not n else 2
     if not argv or argv[0] not in ("status", "restore", "restore-chain", "slim") or (argv[0] == "restore") != (len(argv) == 2 and argv[0] == "restore"):
-        print("用法：paper_ledger.py status ｜ restore 封存路徑 ｜ restore-chain [最後一日封存路徑] ｜ slim")
+        print("用法：paper_ledger.py preflight [日期] ｜ status ｜ restore 封存路徑 ｜ restore-chain [最後一日封存路徑] ｜ slim")
         return 2
     if argv[0] != "status" and os.environ.get("LEDGER_WRITE", "").strip() != "1":
         print("需 LEDGER_WRITE=1 才會寫入")

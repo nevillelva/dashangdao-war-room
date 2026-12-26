@@ -184,6 +184,20 @@ def case_slim_old_rows_after_verified_archive(db):
     srv.shutdown()
 
 
+def case_failed_archives_are_caught_up_and_reads_stay_bounded(db):
+    st, srv = storage()
+    st.ensure_bucket()
+    many = [DAYS[0]]
+    while len(many) < 45:
+        many.append(F.next_trading_day(many[-1], F.tw_calendar.CLOSED))
+    for i, d in enumerate(many):
+        step(db, d, **({"activation": d} if not i else {}))
+    assert len(L.archive_missing(db, st)) == 45 and L.archive_missing(db, st) == []       # 累積 45 天沒封存：一次補齊
+    assert L.slim(db, st)["slimmed"] == many[:35] and L.slim(db, st) == {"slimmed": [], "kept_full": 10}
+    assert len(list(L._newest(db, L._slimmed))) == 40                                      # 第二頁已全部處理，不再讀更舊的
+    srv.shutdown()
+
+
 def case_first_day_never_advanced_can_be_reactivated(db):
     step(db, D[0], activation=D[0], data=None)
     raises(lambda: F.section(db, D[1], inp(D[1]), today=D[1]), A.ReplayNeeded)
@@ -306,6 +320,31 @@ def test_missing_guard_fails_closed():
     db = Old({})
     e = raises(lambda: P.save(db, {"日期": D[0], "x": 1}), L.LedgerGuardMissing)
     assert "supabase_migration_r76_paper_ledger_guard.sql" in str(e) and not db.writes
+
+
+def test_preflight_lists_every_missing_condition_and_never_writes():
+    import private_code
+    db = T.DB({})
+    st, srv = storage()
+    st.ensure_bucket()
+    got = {n: ok for n, ok, _ in L.preflight(db, st, D[0])}
+    assert got == {"資料庫併發保護": True, "私有程式": False, "私有種子": False, "休市日曆": True, "當日法人": False, "當日行情": False, "除權息預告": False, "FinMind 憑證": False}, got
+    pin = private_code.PIN
+    private_code.PIN, row = private_code.pack({"paper_inputs.py": "X = 1\n"})
+    try:
+        pool = [f"T{i}" for i in range(10)]
+        db = T.DB({P.TABLE: [{"id": 1, **row}], "bt_dataset": [{"set_name": "r62_backfill_control", "part": 0, "meta": {"symbols": pool}}],
+                   "inst_holding": [{"date": D[0], "symbol": s} for s in pool[:9]], "twse_market_snapshot": [{"trade_date": D[0], "symbol": str(i), "close_price": 1.0} for i in range(700)],
+                   "official_open_data": [{"dataset": "exdiv_upcoming", "symbol": "x", "data_date": "2099-01-01"}]})
+        st.put(L.SEED_PATH, b"x")
+        res = L.preflight(db, st, D[0], True)
+        assert all(ok for _, ok, _ in res), res
+        db.src["inst_holding"].pop()                                      # 8/10 檔：低於下限
+        assert [n for n, ok, _ in L.preflight(db, st, D[0], True) if not ok] == ["當日法人"]
+        assert not db.writes
+    finally:
+        private_code.PIN = pin
+        srv.shutdown()
 
 
 def test_ledger_report_needs_a_basis():
