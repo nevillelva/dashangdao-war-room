@@ -178,7 +178,7 @@ from dashangdao_helpers import (
     _fmt_pullback_health, _fmt_rebound_health, _fmt_trend_regime_tag,
     _fmt_order_book_pressure, _fmt_today_liquidity, _fmt_day_trader_and_margin, _fmt_official_open_data,
     _fmt_vwap_position, _fmt_daytrade_verdict_banner, _fmt_broker_style_block, _fmt_events_block, broker_style_short_text, _fmt_main_force_cost, _fmt_vwap,
-    _pick_col, t86_net_columns, _detect_mops_industry, build_backtest_advice, assess_filter_stability,
+    _pick_col, t86_net_columns, t86_import_rows, _detect_mops_industry, build_backtest_advice, assess_filter_stability,
     # 【R98續110第二輪，這批因為第一輪已解決部分依賴而變得可搬】
     _classify_dividend_date, _clean_symbol_keyed_dict, _fmt_daytrade_summary,
     _format_live_date_human, get_intraday_projection, summarize_calibration_by_broker, BlockTimer,
@@ -3456,34 +3456,28 @@ def process_twse_csv(uploaded_files):
     for file_bytes in uploaded_files:
         raw_bytes = file_bytes.getvalue()
         try:
-            decoded_content = raw_bytes.decode('big5', errors='ignore')
-        except Exception:
+            decoded_content = raw_bytes.decode('big5')
+        except UnicodeDecodeError:
+            st.warning("⚠️ T86 檔案編碼無效，跳過此檔")
             continue
         try:
             first_line = decoded_content.split('\n')[0]
             date_match = re.search(r'(\d+)年(\d+)月(\d+)日', first_line)
-            file_date = (f"{int(date_match.group(1)) + 1911}-{date_match.group(2).zfill(2)}-{date_match.group(3).zfill(2)}"
-                         if date_match else get_last_trading_date())
+            if date_match is None:
+                raise ValueError("檔案缺少明確資料日期")
+            file_date = f"{int(date_match.group(1)) + 1911}-{date_match.group(2).zfill(2)}-{date_match.group(3).zfill(2)}"
 
-            df = pd.read_csv(io.StringIO(decoded_content), skiprows=1, thousands=',')
+            df = pd.read_csv(io.StringIO(decoded_content), skiprows=1, thousands=',', dtype=str)
             cols = list(df.columns)
 
             code_col = _pick_col(cols, ['代號'])
             f_col, t_col, d_col = t86_net_columns(cols)
 
-            if not code_col or not f_col:
+            if not all((code_col, f_col, t_col, d_col)):
                 st.warning(f"⚠️ 欄位辨識失敗，跳過此檔（可辨識欄位：{cols[:6]}…）")
                 continue
 
-            batch_args = []
-            for _, row in df.iterrows():
-                code = str(row[code_col]).strip()
-                if len(code) == 4 and code.isdigit():
-                    # safe_float 已修復負號，賣超才不會被誤記成買超
-                    f_buy = int(safe_float(row[f_col]) / 1000)
-                    t_buy = int(safe_float(row[t_col]) / 1000) if t_col else 0
-                    d_buy = int(safe_float(row[d_col]) / 1000) if d_col else 0
-                    batch_args.append((file_date, code, f_buy, t_buy, d_buy))
+            batch_args = t86_import_rows(df, file_date, code_col, f_col, t_col, d_col)
 
             with DB_LOCK:
                 # 【R95修復】margin原本硬寫0.0，這批T86資料沒有融資欄位，

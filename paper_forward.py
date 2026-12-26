@@ -12,6 +12,7 @@
 import gzip
 import hashlib
 import json
+import re
 from datetime import date, timedelta
 
 import paper_accounts as A
@@ -136,12 +137,61 @@ def archive(store, report):
     return {"path": path, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
+def _validate_restored_report(report, day):
+    """Validate report identity and the current account format before returning it."""
+    if not isinstance(report, dict) or report.get("日期") != day:
+        raise RuntimeError("封存報告日期與路徑不符")
+    date.fromisoformat(day)
+    if report.get("預覽") or report.get("版本", 3) != 3:
+        raise RuntimeError("封存報告為預覽或不支援的版本")
+    sec = report.get("前瞻")
+    if sec is None:
+        return
+    if not isinstance(sec, dict):
+        raise RuntimeError("封存前瞻格式無效")
+    if "帳" not in sec:
+        return  # 未啟用／拒絕推進的每日報告可以沒有帳本。
+    if (sec.get("版本"), sec.get("口徑鎖"), sec.get("訊號來源")) != (VERSION, LOCK, SIGNAL_SOURCE):
+        raise RuntimeError("封存帳本版本或口徑不同")
+    start = sec.get("起算日")
+    if not isinstance(start, str):
+        raise RuntimeError("封存帳本缺啟用日")
+    date.fromisoformat(start)
+    books = sec["帳"]
+    if start > day or not isinstance(books, dict) or set(books) != set(A.CONFIGS):
+        raise RuntimeError("封存帳別或啟用日無效")
+    for key, book in books.items():
+        if not isinstance(book, dict):
+            raise RuntimeError("封存帳本格式無效")
+        if (book.get("schema") != A.SCHEMA or book.get("key") != key
+                or book.get("start") != start or book.get("config") != A.CONFIGS[key]
+                or book.get("config_digest") != A._digest(A.CONFIGS[key])
+                or not isinstance(book.get("days"), list)
+                or not isinstance(book.get("state"), dict)):
+            raise RuntimeError("封存帳本結構或參數不符")
+        last = book["state"].get("last")
+        if last is not None:
+            date.fromisoformat(last)
+            if not start <= last <= day:
+                raise RuntimeError("封存帳本日期超出報告範圍")
+
+
 def restore(store, path):
-    """從私有 Storage 取回一份封存報告；檔名內的內容雜湊不符就拒絕。寫回資料庫由呼叫端用 paper_daily.save。"""
+    """Read and validate an archive; callers must separately protect newer DB state."""
+    match = re.fullmatch(r"paper_daily/(\d{4}-\d{2}-\d{2})/([0-9a-f]{64})\.json\.gz", path)
+    if not match:
+        raise RuntimeError("封存路徑無效")
+    day, digest = match.groups()
+    date.fromisoformat(day)
     data = store.get(path)
     if data is None:
         raise RuntimeError("封存物件不存在")
     raw = gzip.decompress(data)
-    if not path.endswith(hashlib.sha256(raw).hexdigest() + ".json.gz"):
+    if hashlib.sha256(raw).hexdigest() != digest:
         raise RuntimeError("封存雜湊不符")
-    return json.loads(raw)
+    def reject_constant(value):
+        raise ValueError("封存 JSON 含非有限數值")
+    report = json.loads(raw, parse_constant=reject_constant)
+    json.dumps(report, allow_nan=False)  # 也拒絕指數溢位解析出的 infinity。
+    _validate_restored_report(report, day)
+    return report

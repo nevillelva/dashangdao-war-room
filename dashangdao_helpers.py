@@ -1473,11 +1473,49 @@ def _pick_col(cols, must_all, must_none=()):
 def t86_net_columns(cols):
     """T86 CSV 表頭 → (外資, 投信, 自營商) 買賣超欄名。
     【R75】「外陸資買賣超股數(不含外資自營商)」同時含「自營商」「買賣超」，自營商欄必須排除含「外」的欄位。"""
-    f = _pick_col(cols, ['外陸資', '買賣超']) or _pick_col(cols, ['外資', '買賣超'], ['自營'])
-    t = _pick_col(cols, ['投信', '買賣超'])
-    d = (_pick_col(cols, ['自營商', '買賣超'], ['外', '自行買賣', '避險'])
-         or _pick_col(cols, ['自營商', '買賣超'], ['外']))
+    def unique(predicate):
+        matches = [c for c in cols if predicate(str(c))]
+        return matches[0] if len(matches) == 1 else None
+    f = unique(lambda c: '外陸資' in c and '買賣超' in c)
+    if f is None:
+        f = unique(lambda c: '外資' in c and '買賣超' in c and '自營' not in c)
+    t = unique(lambda c: '投信' in c and '買賣超' in c)
+    d = unique(lambda c: '自營商' in c and '買賣超' in c
+               and not any(word in c for word in ('外', '自行買賣', '避險')))
     return f, t, d
+
+
+def t86_import_rows(df, file_date, code_col, f_col, t_col, d_col):
+    """Validate the whole file before either local or cloud writes. Share units stay integer."""
+    from datetime import date
+    from decimal import Decimal, InvalidOperation
+    date.fromisoformat(file_date)
+    if not all((code_col, f_col, t_col, d_col)) or len(set(df.columns)) != len(df.columns):
+        raise ValueError("法人合計欄位缺漏或重複")
+    # pandas mangles duplicate CSV headers as '.1'; reject those before selecting values.
+    if any(re.search(r"\.\d+$", str(c)) for c in df.columns):
+        raise ValueError("CSV 欄位重複或不明")
+    def lots(value):
+        try:
+            number = Decimal(str(value).strip().replace(',', ''))
+        except InvalidOperation:
+            raise ValueError("法人數值無效") from None
+        if not number.is_finite() or number != number.to_integral_value():
+            raise ValueError("法人數值缺漏或非整數股數")
+        return int(number / 1000)
+    rows, seen = [], set()
+    for _, row in df.iterrows():
+        code = str(row[code_col]).strip()
+        if len(code) != 4 or not code.isdigit():
+            continue  # ETF、權證及合計列不屬此匯入母體。
+        if code in seen:
+            raise ValueError("證券代號重複")
+        seen.add(code)
+        rows.append((file_date, code, lots(row[f_col]), lots(row[t_col]), lots(row[d_col])))
+    if not rows:
+        raise ValueError("沒有有效普通股資料")
+    return rows
+
 
 
 def _detect_mops_industry(cols):

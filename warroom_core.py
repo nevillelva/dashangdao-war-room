@@ -4889,11 +4889,15 @@ def compute_landmine_flag(symbol, curr_price, rev_yoy, f_5d, token=None, pe_year
     任何一段資料抓不到，保守回傳landmine=False（不誤判成地雷，也不假裝
     有地雷警訊），不中斷呼叫端的整體評分流程。
     """
+    from pe_quality import describe_pe_history
+    quality = describe_pe_history(None)
     _empty_result = {'landmine': False, 'percentile': None, 'pe': None, 'eps': None,
-                     'pe_hist_df': None, 'score_delta': 0}
+                     'pe_hist_df': None, 'score_delta': 0, 'pe_quality': quality}
     try:
         if pe_hist_df is None:
             pe_hist_df = fetch_pe_history(symbol, token, years=pe_years, sb=sb)
+        quality = describe_pe_history(pe_hist_df)
+        _empty_result['pe_quality'] = quality
         if pe_hist_df is None or pe_hist_df.empty or 'PER' not in pe_hist_df.columns:
             return _empty_result
         valid_pe = pe_hist_df['PER'].dropna()
@@ -4915,7 +4919,7 @@ def compute_landmine_flag(symbol, curr_price, rev_yoy, f_5d, token=None, pe_year
         landmine = bool(is_expensive and (rev_yoy is not None and rev_yoy < 0)
                         and (f_5d is not None and f_5d < 0))
         return {'landmine': landmine, 'percentile': percentile, 'pe': pe, 'eps': eps,
-               'pe_hist_df': pe_hist_df, 'score_delta': _pe_score['score_delta']}
+               'pe_hist_df': pe_hist_df, 'score_delta': _pe_score['score_delta'], 'pe_quality': quality}
     except Exception as e:
         print(f"[compute_landmine_flag] {symbol} 計算失敗，保守回傳False："
               f"{type(e).__name__}: {e}")
