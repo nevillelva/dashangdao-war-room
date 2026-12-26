@@ -3903,15 +3903,21 @@ def sb_save_user_state(payload):
 
 def sb_load_user_state():
     """從 Supabase 讀回使用者狀態；未啟用或查無資料回 None。"""
+    return _load_user_state()[1]
+
+
+def _load_user_state():
+    """【R76】回傳 (狀態, 內容)。狀態 ok／empty／error：讀取失敗不可以跟「沒有存過」混在一起。"""
     def _do():
         return SUPABASE_CONN.table("user_state").select("state_value").eq("state_key", USER_STATE_KEY).limit(1).execute()
     ok, res = _sb_safe(_do)
     if ok and res is not None and getattr(res, "data", None):
         try:
-            return res.data[0]["state_value"]
+            v = res.data[0]["state_value"]
+            return ("ok", v) if isinstance(v, dict) and v else ("empty", None)
         except Exception:
-            return None
-    return None
+            return "error", None
+    return ("empty" if ok and res is not None else "error"), None
 
 
 def sb_get_data_cache(cache_key):
@@ -6224,8 +6230,9 @@ def hydrate_state_from_cloud():
     雲端有資料就用雲端的（較新、跨裝置一致）；雲端沒有就維持本機 JSON 載入的結果。
     """
     if not SUPABASE_ENABLED:
+        st.session_state['cloud_hydrate_status'] = 'disabled'
         return False
-    cloud = sb_load_user_state()
+    st.session_state['cloud_hydrate_status'], cloud = _load_user_state()
     if not cloud or not isinstance(cloud, dict):
         return False
     # 【R95續23】股票代號dict如果帶$前綴髒污，會讓後續每個用到代號的地方
@@ -6303,7 +6310,7 @@ VIEWER_PUBLIC_COLUMNS = {
     "market_signal_snapshot": _c("trade_date symbol score reasons created_at"),
     "smart_money_candidates": _c("id trade_date symbol patterns turnover_pct vol_ratio_5d created_at trading_value inst_net_5d foreign_streak "
                                  "trust_streak shares above_ma20 above_ma60 broke_20d_high rev_yoy"),
-    "overnight_scan_results": _c("symbol scan_date matched_commands score name price card_snapshot sig"),
+    "overnight_scan_results": _c("symbol scan_date matched_commands score name price card_snapshot sig peq"),
     "premarket_outcome": _c("brief_date symbol category direction score close_prev ret_1d ret_5d updated_at"),
     "financial_health_snapshot": _c("id symbol scan_quarter scan_date quarter_date gross_margin roe cash_quality cash_quality_note created_at "
                                     "updated_at debt_ratio interest_coverage free_cash_flow risk_score risk_level current_ratio"),
