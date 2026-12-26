@@ -50,6 +50,9 @@ check("重複列不重複計數", r["close_valid"] == 1000)
 r = DS.summarize_day("2026-12-18", [row(s, dealer_buy=5) for s in U], U)
 check("自營商＝外資（錯欄特徵）要標示", r["dealer_suspect"] == 1000 and r["blocks_signal"] is False, r.get("dealer_suspect"))
 
+r = DS.summarize_day("2026-10-12", [row(s, trading_volume=None) for s in U], U)
+check("有收盤但整批缺成交量：不得顯示 complete", r["status"] == "partial" and r["missing_volume"] == 1000, r["status"])
+
 snap, inst = [], []
 for d in ("2026-12-18", "2026-12-21"):
     snap += [{"trade_date": d, "symbol": s, "close_price": 10.0, "trading_volume": 1} for s in U]

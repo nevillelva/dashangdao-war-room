@@ -2,7 +2,7 @@
 
 status：
   complete 母體內行情與法人全部有效
-  partial  有缺漏（missing_close／missing_inst 列出代號）；覆蓋不足 MIN_COVERAGE 時 blocks_signal=True
+  partial  有缺漏（missing_close／missing_inst 列出代號，missing_volume 是有收盤但缺量的檔數）；覆蓋不足 MIN_COVERAGE 時 blocks_signal=True
   missing  行情或法人整日沒有任何有效值
   unknown  沒有母體、休市或讀取失敗，無法判斷（一律 blocks_signal=True，畫面不得顯示為安全）
 blocks_signal 是「整個上市市場今天能不能出訊號」；個別股票缺資料由 system_scheduler 逐檔阻擋。
@@ -45,17 +45,18 @@ def summarize_day(day, snapshot_rows, universe):
             inst.add(s)
             suspect += vals[0] != 0 and vals[0] == vals[2]
     out = {"date": day, "universe": None if universe is None else len(universe), "close_valid": len(close),
-           "volume_valid": len(volume), "inst_valid": len(inst), "missing_close": [], "missing_inst": [],
+           "volume_valid": len(volume), "inst_valid": len(inst), "missing_close": [], "missing_inst": [], "missing_volume": 0,
            "status": "unknown", "blocks_signal": True, "dealer_suspect": suspect,
            "source": "twse_market_snapshot＋inst_holding（上市）"}
     if not universe:
         return out
     out["missing_close"] = sorted(set(universe) - close)
     out["missing_inst"] = sorted(set(universe) - inst)
+    out["missing_volume"] = len(close - volume)          # 有收盤卻沒有成交量（10/12、10/13 各約 930 檔）
     if not close or not inst:
         out["status"] = "missing"
         return out
-    out["status"] = "partial" if out["missing_close"] or out["missing_inst"] else "complete"
+    out["status"] = "partial" if out["missing_close"] or out["missing_inst"] or out["missing_volume"] else "complete"
     out["blocks_signal"] = min(len(close), len(inst)) < MIN_COVERAGE * len(universe)
     return out
 
