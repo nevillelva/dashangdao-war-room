@@ -6,8 +6,7 @@
 每一步呼叫的都是正式程式本體（private_code.load、paper_daily.main、paper_ledger.*、bt_cache_store.SupabaseStorage）。
 
   python3 scripts/r76_isolated/paper_flow.py 收據.json                     本機 PostgreSQL＋psql 客戶端＋假 Storage（HTTP）
-  python3 scripts/r76_isolated/paper_flow.py 收據.json --stack              真的 supabase-py → PostgREST → PostgreSQL 與 storage-api
-      需環境變數 R76_URL、R76_KEY（service_role）、R76_PSQL（可直連該庫的 psql 連線字串）；主機只接受 127.0.0.1／localhost。
+  python3 scripts/r76_isolated/paper_flow.py 收據.json --stack              真的 supabase-py → PostgREST → PostgreSQL 與 storage-api（見 stack.py，只接受本機）
   加 --world 檔案.py                                                         換成私有程式與其合成行情（檔案留在私有目錄，不進 repo）
 
 時鐘是注入的（固定在合成交易日當晚）；本流程產生的帳本只證明程式行為，不是前瞻紀錄，也不可搬到正式庫。
@@ -23,7 +22,6 @@ import subprocess
 import sys
 import types
 from datetime import datetime, timezone
-from urllib.parse import urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -92,27 +90,36 @@ class LocalBackend:
 
 
 class StackBackend:
-    layers = {"資料庫": "真：隔離 PostgreSQL", "REST 層": "真：supabase-py → PostgREST", "Storage 服務": "真：storage-api", "Storage 客戶端": "真：bt_cache_store.SupabaseStorage"}
+    layers = {"資料庫": "真：Supabase 本機站 PostgreSQL 17（隔離）", "REST 層": "真：supabase-py → Kong → PostgREST", "Storage 服務": "真：Supabase storage-api（私有 bucket）", "Storage 客戶端": "真：bt_cache_store.SupabaseStorage"}
 
     def __init__(self):
-        self.url, self.key, dsn = (os.environ[k] for k in ("R76_URL", "R76_KEY", "R76_PSQL"))
-        for u in (self.url, dsn):
-            if urlparse(u).hostname not in ("127.0.0.1", "localhost"):
-                raise SystemExit("只接受本機隔離環境，拒絕執行")
+        import stack
         from supabase import create_client
-        self.create_client = create_client
-
-        def sql(text):
-            r = subprocess.run(["psql", dsn, "-XqAt", "-v", "ON_ERROR_STOP=1"], input=text, capture_output=True, text=True)
-            if r.returncode:
-                raise RuntimeError(r.stderr[-300:])
-            return r.stdout
-        self.sql = sql
-        if int(sql(f"select count(*) from {LEDGER_ROWS}")):
-            raise SystemExit("隔離庫已有帳本列，請用全新的庫")
+        self.pg = stack.Stack()                      # 每次重建空的隔離結構；只接受本機
+        self.url, self.key, self.sql, self.create_client = self.pg.url, self.pg.key, self.pg.sql, create_client
 
     def close(self):
         pass
+
+
+class LostReply:
+    """資料庫已寫入成功、回應卻沒送達：讓 paper_ledger_put 執行完才斷線。"""
+
+    def __init__(self, sb):
+        self.sb = sb
+
+    def __getattr__(self, k):
+        return getattr(self.sb, k)
+
+    def rpc(self, name, params):
+        q = self.sb.rpc(name, params)
+        if name != "paper_ledger_put":
+            return q
+
+        def execute():
+            q.execute()
+            raise ConnectionError("模擬：寫入後斷線")
+        return types.SimpleNamespace(execute=execute)
 
 
 def clock(day):
@@ -133,7 +140,7 @@ class Flow:
         if not ok:
             raise SystemExit(f"流程中止於：{name}")
 
-    def daily(self, day, **env):
+    def daily(self, day, client=None, **env):
         """呼叫真正的 paper_daily.main()；回傳 (結束碼, 公開日誌)。"""
         base = {"SUPABASE_URL": self.b.url, "SUPABASE_KEY": self.b.key, "REVIEW_DAY": day, "FORWARD_AUTO": "1", "GITHUB_RUN_ID": "isolated"}
         drop = ("REVIEW_WRITE", "REVIEW_ARCHIVE", "FORWARD_ACTIVATION", "FORWARD_CLOSED", "FORWARD_INPUT", "REVIEW_OUT", "DB_ARCHIVE_BUCKET", "SUPABASE_STORAGE_KEY", "FINMIND_TOKEN")
@@ -141,7 +148,7 @@ class Flow:
         for k in drop:
             os.environ.pop(k, None)
         os.environ.update(base, **env)
-        sys.modules["supabase"] = types.SimpleNamespace(create_client=self.b.create_client)
+        sys.modules["supabase"] = types.SimpleNamespace(create_client=client or self.b.create_client)
         P.datetime = clock(day)
         buf = io.StringIO()
         try:
@@ -184,6 +191,9 @@ class Flow:
         # 3 種子
         self.w.prepare(sql, days); self.w.patch(paper_inputs, days)
         rc, log = self.daily(days[0], REVIEW_WRITE="1", REVIEW_ARCHIVE="1", FORWARD_ACTIVATION=days[0])
+        self.note("私有 bucket 不存在：視為設定錯誤，整次中止不寫入", rc == 1 and not self.rows(), 結束碼=rc, 日誌=log)
+        store.ensure_bucket(); store.ensure_bucket()
+        rc, log = self.daily(days[0], REVIEW_WRITE="1", REVIEW_ARCHIVE="1", FORWARD_ACTIVATION=days[0])
         r0 = P.load_report(sb, days[0])
         self.note("沒有種子時不推進、不登記啟用日", rc == 2 and not (r0 or {}).get("前瞻", {}).get("帳"), 結束碼=rc, 日誌=log)
         seed = paper_inputs.build_seed(sb, store, "")
@@ -197,9 +207,18 @@ class Flow:
         rc, log = self.daily(days[0], FORWARD_ACTIVATION=days[0])
         self.note("預覽不寫入", rc == 0 and self.rows() == before, 結束碼=rc, 日誌=log, 寫入列數=len(self.rows()) - len(before))
         # 5–6 寫入與重跑
+        rc, log = self.daily(days[0], client=lambda u, k: LostReply(self.b.create_client(u, k)), REVIEW_WRITE="1", REVIEW_ARCHIVE="1", FORWARD_ACTIVATION=days[0])
+        lost = self.rows()
+        self.note("寫入成功但回應遺失：該次回報失敗", rc == 1 and len(lost) == 1 and lost[0][4] == F.ADVANCED, 結束碼=rc, 日誌=log, 列=lost)
+        if isinstance(self.b, StackBackend):
+            limit = lambda n: self.b.pg.http("PUT", f"/storage/v1/bucket/{BUCKET}", json={"public": False, "file_size_limit": n}).raise_for_status()
+            limit(1)
+            rc, log = self.daily(days[0], REVIEW_WRITE="1", REVIEW_ARCHIVE="1")
+            limit(None)
+            self.note("真 Storage 拒收上傳：回報失敗，帳本已寫入且不受影響", rc == 1 and self.rows() == lost and not store.list("paper_daily/" + days[0]), 結束碼=rc, 日誌=log)
         rc, log = self.daily(days[0], REVIEW_WRITE="1", FORWARD_ACTIVATION=days[0])
         first = self.rows()
-        self.note("寫入首日", rc == 0 and len(first) == 1 and first[0][4] == F.ADVANCED, 結束碼=rc, 日誌=log, 列=first)
+        self.note("失敗後續跑首日：仍是同一列、不重複累加", rc == 0 and first == lost and len(first) == 1 and first[0][4] == F.ADVANCED, 結束碼=rc, 日誌=log, 列=first)
         # 7 封存在寫入後才失敗 → 重跑補上
         rc, log = self.daily(days[0], REVIEW_WRITE="1", REVIEW_ARCHIVE="1")
         self.note("同日重跑：同一列、版次與內容不變，並補上缺少的封存", rc == 0 and self.rows() == first and any(x.startswith("封存 ") for x in log), 結束碼=rc, 日誌=log, 列=self.rows())
@@ -215,6 +234,16 @@ class Flow:
         except L.LedgerConflict as e:
             why = e.reason
         self.note("舊封存不能覆蓋較新帳本", why == "same_day_exists" and self.rows() == two, 原因=why)
+        if isinstance(self.b, StackBackend):
+            for role in ("anon", "authenticated"):
+                code = {k: self.b.pg.http(*q, role=role).status_code for k, q in {
+                    "讀帳本表": ("GET", f"/rest/v1/{P.TABLE}?select=summary"), "公開網址": ("GET", f"/storage/v1/object/public/{BUCKET}/{paths[0]}"),
+                    "登入網址": ("GET", f"/storage/v1/object/authenticated/{BUCKET}/{paths[0]}")}.items()}
+                code["呼叫寫入函式"] = self.b.pg.http("POST", "/rest/v1/rpc/paper_ledger_put", role=role, json={"p_day": days[0], "p_report": {}, "p_run_id": "x", "p_mode": "save"}).status_code
+                seen = self.b.pg.http("POST", f"/storage/v1/object/list/{BUCKET}", role=role, json={"prefix": "paper_daily", "limit": 10}).json()
+                self.note(f"{role} 讀不到帳本與封存、不能寫入", min(code.values()) >= 400 and not (seen if isinstance(seen, list) else []), HTTP狀態=code, 可列出物件=seen)
+            meta = self.b.pg.http("GET", f"/storage/v1/bucket/{BUCKET}").json()
+            self.note("bucket 為私有", meta.get("public") is False, 設定={k: meta.get(k) for k in ("id", "public", "file_size_limit")})
         # 8 資料庫遺失 → 還原 → 再推進
         sql(f"set session_replication_role = replica; delete from {LEDGER_ROWS}")
         gone = len(self.rows())
@@ -249,8 +278,8 @@ def main(argv=None):
         private_code.PIN = pin
         rec = {"說明": "隔離環境、合成行情、注入時鐘；不是前瞻紀錄", "產生時間": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "commit": subprocess.run(["git", "-C", REPO, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
-               "未提交變更": bool(subprocess.run(["git", "-C", REPO, "status", "--porcelain"], capture_output=True, text=True).stdout.strip()),
-               "元件": {**b.layers, "私有程式": world.label, "行情": "合成"}, "資料庫版本": b.sql("select version()").strip(), "全部通過": ok, "步驟": f.steps}
+               "未提交變更": bool(subprocess.run(["git", "-C", REPO, "status", "--porcelain", "-uno"], capture_output=True, text=True).stdout.strip()),
+               "元件": {**b.layers, "私有程式": world.label, "行情": "合成"}, "資料庫版本": b.pg.versions() if a.stack else b.sql("select version()").strip(), "全部通過": ok, "步驟": f.steps}
         with open(a.out, "w", encoding="utf-8") as fh:
             json.dump(rec, fh, ensure_ascii=False, indent=1, default=str)
         b.close()

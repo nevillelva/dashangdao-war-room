@@ -3,14 +3,17 @@
 """三帳帳本的資料庫端併發保護、還原、瘦身（全部合成資料）。直接執行：python3 test_r76_paper_ledger.py
 
 同一組情境跑兩次：記憶體假庫（任何環境）與真正的 PostgreSQL（本機已安裝才跑；沒有就明說略過）。
+R76_STACK=1 時改用本機 Supabase 站：supabase-py → PostgREST → PostgreSQL 17，封存用真正的 storage-api（scripts/r76_isolated/stack.py）。
 真正的併發由兩條獨立資料庫連線驗證，假庫不算數。
 """
 import copy
+import itertools
 import json
 import os
 import subprocess
 import sys
 import time
+import types
 from concurrent.futures import ThreadPoolExecutor
 
 import paper_accounts as A
@@ -27,6 +30,7 @@ import local_pg  # noqa: E402
 from bt_cache_store import SupabaseStorage  # noqa: E402
 
 D, inp = TF.D, TF.inp
+DbError = (local_pg.PgError,)
 DAYS = [D[0]]
 while len(DAYS) < 14:
     DAYS.append(F.next_trading_day(DAYS[-1], F.tw_calendar.CLOSED))
@@ -54,7 +58,14 @@ def step(db, day, **k):
     return rep
 
 
+STACK, SEQ = None, itertools.count(1)
+
+
 def storage():
+    if STACK:
+        name = f"r76-test-{next(SEQ)}"
+        STACK.drop_bucket(name)
+        return SupabaseStorage(STACK.url, STACK.key, name), types.SimpleNamespace(shutdown=lambda: STACK.drop_bucket(name))
     s = fake_storage_server.start()
     return SupabaseStorage(s.url, s.key, "db-archive"), s
 
@@ -234,15 +245,15 @@ def pg_direct_writes_are_refused(c):
     t = db.table(P.TABLE)
     for q in (lambda: t.insert({"summary": P.PREFIX + D[1], "report": {}}), lambda: db.table(P.TABLE).update({"report": {}}).eq("summary", P.PREFIX + D[0]),
               lambda: db.table(P.TABLE).delete().eq("summary", P.PREFIX + D[0]), lambda: db.table(P.TABLE).update({"summary": "x"}).eq("summary", P.PREFIX + D[0])):
-        assert raises(lambda: q().execute(), local_pg.PgError).code == "42501"
+        assert raises(lambda: q().execute(), DbError).code == "42501"
     for _ in range(2):
         db.table(P.TABLE).insert({"summary": "runlog:x", "report": {}}).execute()                 # 其他種類照舊可重複
     db.table(P.TABLE).insert({"summary": "paper_action:1111:2026-12-21", "report": {"factor": .9}}).execute()
     assert db.table(P.TABLE).select("created_at").like("summary", "paper_action:%").execute().data[0]["created_at"].startswith("2126")
     db.table(P.TABLE).insert({"summary": "private_code:x", "report": {}}).execute()
-    assert raises(lambda: db.table(P.TABLE).insert({"summary": "private_code:x", "report": {}}).execute(), local_pg.PgError).code == "23505"
+    assert raises(lambda: db.table(P.TABLE).insert({"summary": "private_code:x", "report": {}}).execute(), DbError).code == "23505"
     for role in ("anon", "authenticated"):
-        assert raises(lambda: L.base(c.client(role), D[0]), local_pg.PgError).code == "42501"
+        assert raises(lambda: L.base(c.client(role), D[0]), DbError).code == "42501"
 
 
 def pg_migration_is_repeatable_and_reversible(c):
@@ -258,16 +269,31 @@ def pg_migration_is_repeatable_and_reversible(c):
     assert step(db, D[1])["前瞻"]["狀態"] == F.ADVANCED                                                # 既有列補上版次後可續跑
 
 
+def run_real(c, label):
+    for f in CASES + [f for n, f in sorted(globals().items()) if n.startswith("pg_")]:
+        wipe(c.client())
+        f(c.client() if f in CASES else c)
+        print(" ", label, f.__name__, "OK")
+
+
 def test_everything_on_real_postgres():
+    global STACK, DbError
+    if os.environ.get("R76_STACK") == "1":
+        import stack
+        from postgrest.exceptions import APIError
+        DbError += (APIError,)
+        STACK = stack.Stack()
+        try:
+            run_real(STACK, "Supabase 本機站")
+        finally:
+            STACK = None
+        return
     if not local_pg.bindir():
         print("略過：本機沒有 PostgreSQL 伺服器程式，併發保護未在此環境驗證")
         assert os.environ.get("R76_REQUIRE_PG") != "1", "要求真資料庫但找不到"
         return
     with local_pg.Cluster() as c:
-        for f in CASES + [f for n, f in sorted(globals().items()) if n.startswith("pg_")]:
-            wipe(c.client())
-            f(c.client() if f in CASES else c)
-            print("  PostgreSQL", f.__name__, "OK")
+        run_real(c, "PostgreSQL")
 
 
 # ---------------------------------------------------------------- 資料庫還沒裝保護：拒絕寫入

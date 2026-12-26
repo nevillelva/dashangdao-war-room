@@ -2,7 +2,7 @@
 """【假服務】本機 HTTP 版 Storage 替身：讓真正的 bt_cache_store.SupabaseStorage 走完整 HTTP 路徑。
 
 回應格式照正式站實測過的行為（重複 bucket 與找不到物件都回 HTTP 400，本文帶 statusCode）。
-它不是 Supabase Storage；安裝真正的 storage-api 後要用同一組流程重跑。
+它不是 Supabase Storage；真元件驗證用 stack.py（同一組流程加 --stack）。
 """
 import json
 import threading
@@ -54,6 +54,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"Key": f"{bucket}/{key}"})
         if self.command == "GET" and p.startswith("object/authenticated/"):
             bucket, _, key = p[21:].partition("/")
+            if bucket not in s.buckets:
+                return self.reply(400, {"statusCode": "404", "error": "Bucket not found", "code": "NoSuchBucket"})
             hit = s.buckets.get(bucket, {}).get(key)
             return self.reply(200, hit[0], "application/octet-stream") if hit else self.reply(400, {"statusCode": "404", "error": "not_found"})
         return self.reply(404, {})
