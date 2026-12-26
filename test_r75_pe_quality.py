@@ -2,11 +2,11 @@
 import ast
 import json
 from pathlib import Path
-import subprocess
 import unittest
 import pandas as pd
 
-BASE="592c75b4c42df9f61b14254f8cba4125c43080c5"
+# Reference outputs captured from published 592c75b; works in shallow CI checkouts.
+REFERENCE_OUTPUTS=[{'landmine': True, 'percentile': None, 'pe': 50.0, 'eps': 2.0, 'score_delta': -12}, {'landmine': True, 'percentile': None, 'pe': 50.0, 'eps': 2.0, 'score_delta': -12}, {'landmine': True, 'percentile': None, 'pe': 50.0, 'eps': 2.0, 'score_delta': -12}, {'landmine': False, 'percentile': None, 'pe': None, 'eps': None, 'score_delta': 0}, {'landmine': True, 'percentile': 98.6, 'pe': 69.0, 'eps': 1.45, 'score_delta': -20}]
 def functions(source):
     ns={"PE_LANDMINE":30.0,"fetch_pe_history":lambda *a,**k:None}
     tree=ast.parse(source)
@@ -16,7 +16,6 @@ def functions(source):
 class QualityTests(unittest.TestCase):
     def setUp(self):
         self.current=functions(Path("warroom_core.py").read_text())
-        self.old=functions(subprocess.check_output(["git","show",BASE+":warroom_core.py"],text=True))
     def quality(self,rows):
         df=pd.DataFrame(rows)
         before=df.copy(deep=True)
@@ -55,9 +54,9 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(r["pe_quality"]["status"],"usable")
         self.assertEqual(r["pe_quality"]["latest_row_date"],"2026-12-24")
     def test_existing_strategy_outputs_unchanged(self):
-        for vals in ([10,20,50],[50,None],[50,0],[-1,-2],list(range(1,70))):
+        for index,vals in enumerate(([10,20,50],[50,None],[50,0],[-1,-2],list(range(1,70)))):
             df=pd.DataFrame({"trade_date":pd.date_range("2026-01-01",periods=len(vals)).strftime("%Y-%m-%d"),"PER":vals})
-            old=self.old("synthetic",100,-1,-1,pe_hist_df=df)
+            old=REFERENCE_OUTPUTS[index]
             new=self.current("synthetic",100,-1,-1,pe_hist_df=df)
             for key in ("landmine","percentile","pe","eps","score_delta"):
                 self.assertEqual(new[key],old[key],(vals,key))
