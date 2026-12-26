@@ -85,8 +85,9 @@ def judge(raw, sym, start, end, targets, existing):
 def _existing(sb, sym, start, end):
     rows = (sb.table("inst_holding").select("date,foreign_buy,trust_buy,dealer_buy").eq("symbol", sym)
             .gte("date", start).lte("date", end).range(0, 999).execute().data) or []
-    return {str(r["date"])[:10]: tuple(int(r.get(k) or 0) for k in ("foreign_buy", "trust_buy", "dealer_buy"))
-            for r in rows}
+    keys = ("foreign_buy", "trust_buy", "dealer_buy")
+    return {str(r["date"])[:10]: tuple(int(r[k]) for k in keys)      # 有空值的既有列不能當 0 比對，視為沒有這筆
+            for r in rows if all(r.get(k) is not None for k in keys)}
 
 
 def run(sb, http_get, dry=True, max_requests=SH.MAX_REQUESTS, interval=SH.INTERVAL, sample=3, sleep=time.sleep):
@@ -98,10 +99,15 @@ def run(sb, http_get, dry=True, max_requests=SH.MAX_REQUESTS, interval=SH.INTERV
     if not (start and end and targets and all(start <= d <= end for d in targets)):
         return {"status": "no_control"}
     set_name = SET_PREFIX + end
-    done = {r["part"] for r in _retry(
-        lambda: SH._all(lambda: sb.table(TABLE).select("part").eq("set_name", set_name).order("part")), sleep)}
+
+    def parts():
+        return {r["part"] for r in _retry(
+            lambda: SH._all(lambda: sb.table(TABLE).select("part").eq("set_name", set_name).order("part")), sleep)}
+
+    done = parts()
     todo = [s for s in map(str, meta.get("symbols") or []) if s.isdigit() and int(s) not in done]
-    res = {"status": "dry" if dry else "complete", "targets": len(todo), "requests": 0, "staged": 0, "written": 0,
+    res = {"status": "dry" if dry else "complete", "targets": len(todo), "requests": 0, "staged": 0,
+           "attempted": 0, "written": 0, "already": 0, "read_back": 0,   # 【R76】要求寫入／新插入／原已存在／寫後回讀
            "new_rows": 0, "overlap": 0, "mismatch": 0, "dealer_mismatch": 0, "incomplete": 0, "bad": 0,
            "flagged": 0, "missing": 0}
     limit = min(sample, max_requests) if dry else max_requests
@@ -109,9 +115,14 @@ def run(sb, http_get, dry=True, max_requests=SH.MAX_REQUESTS, interval=SH.INTERV
 
     def flush():
         if buf and not dry:
-            rows_ = list(buf)
+            rows_, want = list(buf), {r["part"] for r in buf}
+            before = parts() & want
             _retry(lambda: sb.table(TABLE).upsert(rows_, on_conflict="set_name,part", ignore_duplicates=True).execute(), sleep)
-            res["written"] += len(buf)
+            after = parts() & want
+            res["attempted"] += len(want)
+            res["already"] += len(before)
+            res["written"] += len(after - before)
+            res["read_back"] += len(after)
         buf.clear()
 
     stop = None
