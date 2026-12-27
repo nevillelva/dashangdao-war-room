@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """【R76-C】隔離候選版：合成資料庫的查詢語意、資料內容、環境清理與斷網。不需 streamlit。python3 test_r76_ui_candidate.py"""
+import importlib.util
 import json
 import os
 import socket
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 import candidate_db as C
 import start_candidate as SC
@@ -60,11 +62,24 @@ class Seed(unittest.TestCase):
             self.assertNotIn("哨兵", json.dumps(db.tables, ensure_ascii=False))
 
     def test_gap_scenario_has_no_listed_inst_on_latest_day(self):
-        rows = C.build("gap").tables["twse_market_snapshot"]
-        last = max(r["trade_date"] for r in rows)
-        self.assertTrue(all(r["f_buy"] is None and r["t_buy"] is None for r in rows if r["trade_date"] == last))
-        self.assertTrue(any(r["f_buy"] is not None for r in rows if r["trade_date"] < last))
-        self.assertTrue(all(r["f_buy"] is not None for r in C.build("normal").tables["twse_market_snapshot"]))
+        t = C.build("gap").tables
+        last = max(r["trade_date"] for r in t["twse_market_snapshot"])
+        self.assertFalse([r for r in t["inst_holding"] if r["date"] == last])
+        self.assertEqual(len({r["date"] for r in t["inst_holding"]}), len({r["trade_date"] for r in t["twse_market_snapshot"]}) - 1)
+        self.assertTrue([r for r in C.build("normal").tables["inst_holding"] if r["date"] == last])
+
+    @unittest.skipUnless(importlib.util.find_spec("data_status"), "資料狀態模組由另一分支提供，整合後才測")
+    def test_status_module_on_synthetic_data(self):
+        import datetime as dt
+        import data_status
+        import ui_status
+        days = ui_status.recent_days(dt.datetime.now(dt.timezone(dt.timedelta(hours=8))))
+        with unittest.mock.patch.object(data_status, "MIN_UNIVERSE", len(C.SYMBOLS)):
+            got = {s: ui_status.fetch_data_status(C.build(s), days) for s in C.SCENARIOS}
+        self.assertEqual([r["status"] for r in got["normal"][1]], ["complete"] * 3)
+        self.assertEqual((got["gap"][1][0]["status"], got["gap"][1][0]["blocks_signal"], got["gap"][1][1]["status"]), ("missing", True, "complete"))
+        self.assertTrue(got["fail"][0].startswith("error:"))
+        self.assertEqual({r["status"] for r in got["empty"][1]}, {"unknown"})
 
     def test_pe_cases_cover_every_state(self):
         import pandas as pd

@@ -223,6 +223,17 @@ def _snapshot(scenario):
     return rows
 
 
+def _inst(snap):
+    """法人在正式庫放 inst_holding（快照表的法人欄是空的）；缺漏的日子整列都沒有。"""
+    out = []
+    for r in snap:
+        v, r["f_buy"], r["t_buy"], r["d_buy"] = r["f_buy"], None, None, None
+        if v is not None:
+            out.append({"date": r["trade_date"], "symbol": r["symbol"], "foreign_buy": v, "trust_buy": v // 2, "dealer_buy": v // 4,
+                        "margin": 1000, "big_holder": 60.0, "big_holder_date": r["trade_date"]})
+    return out
+
+
 def build(scenario):
     import r65_fake_env as env
     import r73_seed
@@ -236,7 +247,7 @@ def build(scenario):
     snap = _snapshot(scenario)
     last = max(r["trade_date"] for r in snap)
     t = json.loads(json.dumps(t, ensure_ascii=False).replace("哨兵", "合成私人").replace(env.TODAY, last))
-    t["twse_market_snapshot"] = snap
+    t["twse_market_snapshot"], t["inst_holding"] = snap, _inst(snap)
     t["user_state"] = [{"state_key": "commander_main", "state_value": {
         "portfolio": {"2881": {"entry_price": 88.88, "qty": 7, "side": "long"}},
         "pinned_stocks": {"2330": "合成私人標籤", "2317": "合成私人標籤", "2303": "合成私人標籤", "2454": "合成私人標籤"},
@@ -259,7 +270,7 @@ def build(scenario):
     db = Client(t)
     if scenario == "empty":
         for k in ("user_state", "overnight_scan_results", "financial_health_snapshot", "system_portfolio", "etf_trades", "manual_paper_trades",
-                  "twse_market_snapshot", "premarket_brief"):
+                  "twse_market_snapshot", "inst_holding", "premarket_brief"):
             t[k] = []
         t["system_config"] = [r for r in t["system_config"] if r["config_key"] not in ("bt_last_scan", "etf_price_sync_state_v1")]
     if scenario == "fail":
@@ -271,6 +282,11 @@ def build(scenario):
 def install(scenario):
     """在 streamlit 程序內、匯入 dashangdao 之前呼叫一次。"""
     block_network()
+    try:
+        import data_status
+        data_status.MIN_UNIVERSE = len(SYMBOLS)        # 合成母體只有這幾檔；正式門檻不變
+    except ImportError:
+        pass
     import r65_fake_env as env
     env.TODAY = trading_days(2)[0]
     env.install()

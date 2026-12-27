@@ -2775,6 +2775,7 @@ def calculate_signals_worker(symbol, config, ctx=None):
         "pe_percentile": val['pe_percentile'], "pe_p25": val['pe_p25'], "pe_p50": val['pe_p50'],
         "pe_p75": val['pe_p75'], "pe_hist_ok": val['pe_hist_ok'], "pe_extreme": val['pe_extreme'],
         "value_score": val['value_score'], "landmine": val['landmine'],
+        "pe_quality": val['pe_quality'], "eps_source": val['eps_source'],   # 【R76】戰卡、地雷顯示要靠它判「無法判定」
         "is_first_red": is_first_red, "is_yesterday_strong": is_yesterday_strong,
         # 【2026-10-17】查指令名實相符所需特徵（與排程、回測同一個函式）
         **_wc.compute_rule_features(hist),
@@ -8340,7 +8341,7 @@ if nav_section == "情報覆盤":
                     "財務風險": f"{r.get('risk_score', '—')}分（{r.get('risk_level', '—')}）",
                     "殖利率%": _dy if _dy is not None else "—",
                     "現價": _mkt.get("close_price", "—"),
-                    "官方本益比": _pe_scr["latest_per"] if _pe_scr["status"] == "usable" else "無法判定",
+                    "官方本益比": str(_pe_scr["latest_per"]) if _pe_scr["status"] == "usable" else "無法判定",
                     "本益比資料日": _pe_scr["pe_data_date"] or "未核實",
                     "ROE%": r.get("roe", "—"),
                     "毛利率%": r.get("gross_margin", "—"),
@@ -11033,7 +11034,8 @@ if nav_section == "盤中作戰":
         _qo_bt.mark("caption_button")
         # 【R53/R95續27】下拉選單只是選股票，按下「📄查看完整戰卡」才真的對
         # 這一檔單獨做完整計算(fast_mode=False)，不會連帶重算watchlist其他檔。
-        _qo_pick_opts = ["—"] + [f"{r['代號']} {r['名稱']}" for r in rows]
+        # 【R76】選項固定照代號排：同分的列順序每輪不同，選項一變動 Streamlit 就把剛選的股票清回「—」
+        _qo_pick_opts = ["—"] + sorted(f"{r['代號']} {r['名稱']}" for r in rows)
         _qo_pick = st.selectbox("👆 選擇要查看單檔完整戰卡的股票（選好後按下面按鈕才會載入）",
                                 _qo_pick_opts, key="qo_card_pick")
         if _qo_pick != "—":

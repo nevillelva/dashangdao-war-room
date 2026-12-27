@@ -2,6 +2,7 @@
 判讀都是純函式；render_* 只負責畫，st 由呼叫端傳入，方便不裝 streamlit 也能測。錯誤只顯示類別，不顯示內容。"""
 import datetime as dt
 import json
+import re
 
 import pandas as pd
 
@@ -39,6 +40,9 @@ def fetch_data_status(sb, days, loader=None):
         return f"error:{type(e).__name__}", []
     if not got:
         return "empty", []
+    failed = [m[1] for m in (re.match(r"讀取失敗[：:]\s*(\w+)", str(r.get("source") or "")) for r in got.values()) if m]
+    if len(failed) == len(got):          # 檢查模組把例外收成逐日「讀取失敗」；全部都失敗就是來源錯誤，不是資料未知
+        return f"error:{failed[0]}", []
     return "ok", [got.get(d) or {"date": d, "status": "unknown"} for d in days]
 
 
@@ -69,6 +73,9 @@ def data_headline(state, rows):
         return "warning", "最近交易日的資料狀態沒有紀錄。"
     last = rows[0]
     k = _kind(last)
+    if k == "unknown":
+        return "warning", f"❓ {last['date']} 資料狀態未知：無法確認行情與法人有沒有缺漏，不能當作安全" + (
+            "，不產生訊號。" if last.get("blocks_signal") else "。")
     if last.get("blocks_signal"):
         return "warning", (f"🛑 {last['date']} 資料不足，受影響的股票不產生訊號："
                          f"{day_row(last)['缺漏']}。沒有訊號不等於沒有機會，也不等於安全。")

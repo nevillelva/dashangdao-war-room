@@ -646,6 +646,15 @@ def _cached_prices(_sb, sym):
     return _load_prices(_sb, sym)
 
 
+def _qc_readable(sb):
+    """【R76】load_qc_rows 讀取失敗時回空清單（回測端保守處理），畫面要另外知道是「讀不到」不是「沒有」。"""
+    try:
+        sb.table("etf_price_qc").select("symbol").limit(1).execute()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def _cached_qc_raw(_sb, role=None):   # role 進快取鍵
     """【2026-10-13】價格跳動查證所需資料（大幅跳動清單、官方分割、除息、人工查證結果），15 分鐘讀一次。
@@ -654,7 +663,7 @@ def _cached_qc_raw(_sb, role=None):   # role 進快取鍵
         jr = QC.load_jump_rows(_sb)
         return {"jumps": jr, "splits": QC.load_splits(_sb), "divs": QC.load_divs(_sb, [r["symbol"] for r in jr]),
                 "qc": QC.load_qc_rows(_sb), "foreign": QC.load_foreign_symbols(_sb),
-                "no_trade": QC.load_no_trade(_sb)}
+                "no_trade": QC.load_no_trade(_sb), "qc_read_ok": _qc_readable(_sb)}
     except Exception:  # noqa: BLE001
         return None
 
@@ -841,7 +850,7 @@ def render_etf_tab(sb):
     except Exception:  # noqa: BLE001
         _sync = None
     _qraw = _cached_qc_raw(sb, is_admin())
-    _qpend = None if _qraw is None else QC.pending_by_symbol(_qraw["jumps"], QC.build_ctx(
+    _qpend = None if _qraw is None or not _qraw.get("qc_read_ok", True) else QC.pending_by_symbol(_qraw["jumps"], QC.build_ctx(
         _qraw["jumps"], _qraw["splits"], _qraw["divs"], _qraw["qc"],
         _wide_symbols(master, name_map) | set(_qraw.get("foreign") or ()), _qraw.get("no_trade")))
     _es = ui_status.etf_status(master, _sync, _qpend, today)

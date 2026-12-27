@@ -57,6 +57,14 @@ class DataStatus(unittest.TestCase):
             self.assertNotIn("完整", t.text())
             self.assertTrue([x for x in t.out if x[0] in ("warning", "error")])
 
+    def test_module_reports_read_failure_per_day(self):
+        """data_status.load_status 不丟例外，讀取失敗寫在 source；不可以顯示成單純未知。"""
+        bad = {"date": "2026-12-24", "universe": None, "status": "unknown", "blocks_signal": True, "source": "讀取失敗：APIError"}
+        self.assertEqual(S.fetch_data_status(object(), ["2026-12-24"], lambda sb, d: [bad]), ("error:APIError", []))
+        self.assertEqual(S.fetch_data_status(object(), ["2026-12-24", "2026-12-23"], lambda sb, d: [bad, dict(DAY, date="2026-12-23")])[0], "ok")
+        self.assertIn("未知", S.data_headline("ok", [bad])[1])
+        self.assertIn("不產生訊號", S.data_headline("ok", [bad])[1])
+
     def test_requested_day_not_returned_is_unknown(self):
         t = self.run_panel(lambda sb, d: [dict(DAY, date="2026-12-23")])
         self.assertIn("2026-12-24", t.text())
