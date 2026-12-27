@@ -20,23 +20,20 @@ def raises(fn, what=(RuntimeError, ValueError)):
 
 
 class Broken(T.DB):
-    """op：insert/update 時拋例外（fail）或靜默不寫（drop）。"""
-    def __init__(self, data, op, how):
+    """寫入函式拋例外（fail）或回報成功卻沒寫（drop）。"""
+    def __init__(self, data, how):
         super().__init__(data)
-        self.op, self.how = op, how
+        self.how = how
 
-    def table(self, t):
-        q, db = super().table(t), self
-        real = q.execute
+    def rpc(self, name, params):
+        if name != "paper_ledger_put":
+            return super().rpc(name, params)
 
         def execute():
-            if q.mode == db.op:
-                if db.how == "fail":
-                    raise RuntimeError("db down")
-                return T.SimpleNamespace(data=[])
-            return real()
-        q.execute = execute
-        return q
+            if self.how == "fail":
+                raise RuntimeError("db down")
+            return T.SimpleNamespace(data={"status": "saved", "rev": 1})
+        return T.SimpleNamespace(execute=execute)
 
 
 def test_rerun_keeps_one_row_same_id():
@@ -48,10 +45,10 @@ def test_rerun_keeps_one_row_same_id():
 
 def test_silent_or_loud_write_failure_is_reported():
     for how in ("fail", "drop"):
-        raises(lambda: P.save(Broken({}, "insert", how), R))
+        raises(lambda: P.save(Broken({}, how), R))
     old = {P.TABLE: [{"id": 1, "summary": "paper_daily:2026-12-28", "report": {"日期": "2026-12-28", "x": 0}}]}
     for how in ("fail", "drop"):
-        db = Broken({k: [dict(r) for r in v] for k, v in old.items()}, "update", how)
+        db = Broken({k: [dict(r) for r in v] for k, v in old.items()}, how)
         raises(lambda: P.save(db, R))
         assert db.src[P.TABLE][0]["report"]["x"] == 0                      # 舊列保持原樣
 

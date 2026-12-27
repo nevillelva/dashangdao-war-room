@@ -157,6 +157,80 @@ class DB:
     def table(self, t):
         return Q(self, t)
 
+    def rpc(self, name, params):
+        return SimpleNamespace(execute=lambda: SimpleNamespace(data=json.loads(json.dumps(Ledger(self).call(name, params)))))
+
+
+class Ledger:
+    """supabase_migration_r76_paper_ledger_guard.sql 的記憶體版（只供離線測試；與 SQL 的一致性由 test_r76_paper_ledger.py 對真 PostgreSQL 驗證）。"""
+    def __init__(self, db):
+        self.db, self.rows = db, db.src.setdefault("ui_selftest_reports", [])
+
+    @staticmethod
+    def adv(r):
+        return ((r or {}).get("前瞻") or {}).get("狀態") == "已推進"
+
+    def has(self, r):
+        return bool(((r or {}).get("前瞻") or {}).get("帳")) or self.adv(r)
+
+    def call(self, name, p):
+        day = p["p_day"]
+        key = "paper_daily:" + day
+        days = sorted((r for r in self.rows if str(r.get("summary")).startswith("paper_daily:")), key=lambda r: r["summary"])
+        cur = next((r for r in days if r["summary"] == key), None)
+        prior = next((r for r in reversed(days) if r["summary"] < key and self.has(r["report"])), None)
+        after = [r for r in days if r["summary"] > key]
+        rev = lambda r: r and r.get("ledger_rev")
+        if name == "paper_ledger_base":
+            return {"api": 1, "same_rev": rev(cur), "prior_day": prior and prior["summary"][-10:], "prior_rev": rev(prior)}
+        no = lambda why: {"status": "conflict", "reason": why}
+        if name == "paper_ledger_slim":
+            if not cur or rev(cur) != p["p_rev"] or not self.adv(cur["report"]) or not cur["report"]["前瞻"].get("帳"):
+                return no("same_day_changed")
+            if sum(self.adv(r["report"]) for r in after) < 10:
+                return no("too_recent")
+            f = {k: v for k, v in cur["report"]["前瞻"].items() if k != "帳"}
+            return self.write(cur, key, {**cur["report"], "前瞻": {**f, "帳封存": p["p_archive"]}}, cur["run_id"])
+        assert name == "paper_ledger_put", name
+        new, old = json.loads(json.dumps(p["p_report"], allow_nan=False)), cur and cur["report"]
+        assert new["日期"] == day and not new.get("預覽")
+        if cur and old == new:
+            return {"status": "unchanged", "rev": rev(cur)}
+        restore = p["p_mode"] == "restore"
+        later = any((self.has if restore else self.adv)(r["report"]) for r in after)
+        if restore:
+            if cur and (self.has(old) or not self.has(new)):
+                return no("same_day_exists")
+            if later:
+                return no("newer_ledger")
+        elif rev(cur) != p["p_same_rev"]:
+            return no("same_day_changed")
+        if not cur or old.get("前瞻") != new.get("前瞻"):
+            if self.has(old) and not self.has(new):
+                return no("would_erase")
+            if self.adv(old) and not self.adv(new):
+                return no("would_regress")
+            if later and (self.has(old) or self.has(new)):
+                return no("later_advanced")
+            if self.has(new):
+                if not restore and (rev(prior) != p["p_prior_rev"] or (prior and prior["summary"][-10:] != p["p_prior_day"])):
+                    return no("prior_changed")
+                if prior and self.adv(prior["report"]) and self.adv(new) and not any(
+                        d["date"] == prior["summary"][-10:] and d["digest"] == prior["report"]["前瞻"]["輸入摘要"] for d in new["前瞻"]["帳"]["base"]["days"]):
+                    return no("chain_broken")
+        return self.write(cur, key, new, p["p_run_id"])
+
+    def write(self, cur, key, report, run_id):
+        self.db.rev = getattr(self.db, "rev", 0) + 1
+        row = json.loads(json.dumps({"run_id": run_id, "summary": key, "report": report, "created_at": P.KEEP_CREATED_AT, "ledger_rev": self.db.rev}))
+        self.db.writes.append(("ui_selftest_reports", "rpc"))
+        if cur:
+            cur.update(row)
+        else:
+            self.db.nid += 1
+            self.rows.append({"id": self.db.nid, **row})
+        return {"status": "saved", "rev": self.db.rev}
+
 
 class Q:
     def __init__(self, db, t):
@@ -179,8 +253,7 @@ class Q:
         return SimpleNamespace(like=lambda k, v: self._f(lambda r: not str(r.get(k)).startswith(v.rstrip("%"))))
 
     def order(self, k, desc=False):
-        if desc:
-            self.rows = sorted(self.rows, key=lambda r: str(r.get(k)), reverse=True)
+        self.rows = sorted(self.rows, key=(lambda r: str(r.get(k))) if desc or k != "id" else (lambda r: r.get(k) or 0), reverse=desc)
         return self
 
     def limit(self, n):
@@ -248,14 +321,13 @@ def test_collect_and_save_idempotent():
 def test_save_private_table_only_and_overwrites():
     db = database()
     a = P.collect(db, D3)
-    P.save(db, a, "run1"); P.save(db, a, "run2")
+    P.save(db, a, "run1"); P.save(db, a, "run2")                             # 同內容重跑：不重寫，保留首次執行編號
     rows = db.src["ui_selftest_reports"]
-    assert len(rows) == 1 and rows[0]["summary"] == "paper_daily:" + D3 and rows[0]["report"] == a and rows[0]["run_id"] == "run2"
+    assert len(rows) == 1 and rows[0]["summary"] == "paper_daily:" + D3 and rows[0]["report"] == a and rows[0]["run_id"] == "run1"
     assert {t for t, _ in db.writes} == {"ui_selftest_reports"}          # 不寫 system_config、不寫交易
     assert P.load_report(db, D3) == a and P.load_report(db, D2) is None
-    rows.append({"id": 99, "summary": "paper_daily:" + D3, "report": {}})     # 併發殘留的重複列：重跑後收斂成一筆
-    P.save(db, a)
-    assert [r["id"] for r in db.src["ui_selftest_reports"]] == [rows[0]["id"]]
+    P.save(db, {**a, "說明": "更新"}, "run3")
+    assert [(r["id"], r["run_id"]) for r in db.src["ui_selftest_reports"]] == [(rows[0]["id"], "run3")]
     assert not any(w == ("system_config", m) for w in db.writes for m in ("insert", "update", "upsert", "delete"))
 
 
