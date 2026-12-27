@@ -7756,16 +7756,20 @@ def _load_institutional_summary_for_smart_money(sb, stock_code, days_back=5):
         # 新到舊（query已經desc，但保險起見再排一次）
         rows = sorted(rows, key=lambda r: r.get("date", ""), reverse=True)
 
+        # 【R76】最新一筆超過 12 個日曆天（涵蓋春節）就是過舊，不當成目前的法人狀態
+        if str(rows[0].get("date", ""))[:10] < (datetime.now(TAIPEI_TZ) - timedelta(days=12)).strftime("%Y-%m-%d"):
+            return out
+
         def _num(v):
             try:
                 return float(v) if v is not None else 0.0
             except (ValueError, TypeError):
                 return 0.0
 
-        recent = rows[:days_back]
-        inst_net = sum(_num(r.get("foreign_buy")) + _num(r.get("trust_buy")) + _num(r.get("dealer_buy"))
-                       for r in recent)
-        out["inst_net_5d"] = round(inst_net, 1)
+        # 【R76】任何一天任何一類缺值，合計就是未知（None），不把缺值當 0
+        cells = [r.get(k) for r in rows[:days_back] for k in ("foreign_buy", "trust_buy", "dealer_buy")]
+        if all(v is not None for v in cells):
+            out["inst_net_5d"] = round(sum(_num(v) for v in cells), 1)
 
         # 連買天數：從最近一天往回，foreign_buy(或trust_buy)連續為正的天數
         f_streak = 0

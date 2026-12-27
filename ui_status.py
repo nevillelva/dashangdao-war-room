@@ -55,6 +55,7 @@ def _kind(row):
 
 def day_row(row):
     miss = [f"缺{lbl} {len(row.get(k) or [])}" for lbl, k in (("收盤", "missing_close"), ("法人", "missing_inst")) if row.get(k)]
+    miss += [f"{lbl} {row[k]}" for lbl, k in (("缺成交量", "missing_volume"), ("自營商欄疑似錯置", "dealer_suspect")) if row.get(k)]
     show = lambda k: "未知" if row.get(k) is None else str(row[k])   # noqa: E731
     return {"交易日": row.get("date"), "狀態": _STATUS[_kind(row)], "母體": show("universe"), "收盤": show("close_valid"),
             "成交量": show("volume_valid"), "法人": show("inst_valid"), "缺漏": "、".join(miss) or ("—" if _kind(row) == "complete" else "未知"),
