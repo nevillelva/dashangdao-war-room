@@ -875,11 +875,15 @@ def build_ai_strategy_prompt(card_data, direction='long', gate_result=None):
         extra_ask = ""
         summary_label = "【總指揮明日戰略總結】"
 
+    from pe_quality import landmine_view
+    _lm = landmine_view(card_data)
+    lm_str = {"warning": "是", "clear": "未觸發"}.get(_lm["state"]) or (
+        ("是（依較早的本益比，目前無法判定）" if _lm["state"] == "warning_unverified" else "無法判定") + f"（{_lm['reason']}）")
     user_prompt = (
         f"{role}標的：{name} ({code})。"
         f"現價:{price:.2f} | 漲跌:{gain:.2f}% | {system_a_str} | {gate_str} | "
         f"營收YoY:{yoy_str} | PE:{card_data.get('pe')} | 價值分數:{card_data.get('value_score')} | "
-        f"地雷:{'是' if card_data.get('landmine') else '否'} | "
+        f"地雷:{lm_str} | "
         f"外資5日:{card_data.get('f_5d', 0):.0f}張 | {fv_str} | 大戶比例:{bh_str} | "
         f"MACD:{card_data.get('macd_str', '')} | 防守線:{card_data.get('def_line')} | "
         f"移動停利:{card_data.get('trail_stop')}。{extra_ask}"
@@ -4889,7 +4893,7 @@ def compute_landmine_flag(symbol, curr_price, rev_yoy, f_5d, token=None, pe_year
     任何一段資料抓不到，保守回傳landmine=False（不誤判成地雷，也不假裝
     有地雷警訊），不中斷呼叫端的整體評分流程。
     """
-    from pe_quality import describe_pe_history
+    from pe_quality import describe_pe_history, strict_enabled
     quality = describe_pe_history(None)
     _empty_result = {'landmine': False, 'percentile': None, 'pe': None, 'eps': None,
                      'pe_hist_df': None, 'score_delta': 0, 'pe_quality': quality}
@@ -4903,6 +4907,8 @@ def compute_landmine_flag(symbol, curr_price, rev_yoy, f_5d, token=None, pe_year
         valid_pe = pe_hist_df['PER'].dropna()
         valid_pe = valid_pe[valid_pe > 0]
         if valid_pe.empty or curr_price <= 0:
+            return {**_empty_result, 'pe_hist_df': pe_hist_df}
+        if strict_enabled() and quality['status'] != 'usable':   # 【R76】候選策略，預設關；下游以 pe_quality 判讀為「無法判定」
             return {**_empty_result, 'pe_hist_df': pe_hist_df}
 
         latest_per = float(valid_pe.iloc[-1])
@@ -5034,8 +5040,11 @@ def score_zone1_fundamental(c, fin_health=None):
     _dy = float(c.get('div_yield', 0) or 0)
     if _dy >= 3.0:
         bits.append(f"殖利率{_dy:.1f}%")
+    from pe_quality import landmine_view, problem
+    if problem(c.get('pe_quality')):
+        bits.append("⚠️本益比無法判定")
     if c.get('landmine'):
-        bits.append("⚠️地雷警訊")
+        bits.append(landmine_view(c)["text"])
 
     score = vs
     if fin_health:
@@ -7487,7 +7496,7 @@ def fetch_pe_history(symbol, token, years=3, sb=None):
         try:
             start_date = (datetime.now(TAIPEI_TZ) - timedelta(days=int(365 * years))).strftime("%Y-%m-%d")
             res = (sb.table("twse_market_snapshot")
-                  .select("trade_date,pe,pb_ratio,dividend_yield")
+                  .select("trade_date,pe,pb_ratio,dividend_yield,source,created_at")   # 後兩欄只供 pe_quality 說明日期
                   .eq("symbol", symbol)
                   .gte("trade_date", start_date)
                   .order("trade_date", desc=True)
@@ -9187,6 +9196,11 @@ def compute_valuation_river(symbol, token, years=3):
         'p20': float(_s.quantile(0.2)), 'p40': float(_s.quantile(0.4)),
         'p60': float(_s.quantile(0.6)), 'p80': float(_s.quantile(0.8)),
     }
+    from pe_quality import describe_pe_history
+    quality = describe_pe_history(_pe_hist_df)
+    if quality['status'] != 'usable':   # 【R76】最新一筆不可用時，不拿較早的值當「目前」
+        return {'series': _s, 'thresholds': thresholds, 'verdict': '無法判定',
+                'today_pe': None, 'n_days': len(_s), 'pe_quality': quality}
     today_pe = float(_s.iloc[-1])
     if today_pe <= thresholds['p20']:
         verdict = '低估'
@@ -9200,7 +9214,7 @@ def compute_valuation_river(symbol, token, years=3):
         verdict = '高估'
 
     return {'series': _s, 'thresholds': thresholds, 'verdict': verdict,
-            'today_pe': today_pe, 'n_days': len(_s)}
+            'today_pe': today_pe, 'n_days': len(_s), 'pe_quality': quality}
 
 
 def compute_valuation_models(current_price, pe_ratio, pb_ratio, dividend_yield, roe,
@@ -9524,6 +9538,9 @@ def evaluate_single_condition(cmd, card, c_sources=None, selected_k_patterns=Non
         _n = card.get('near_ma20_pct')
         return bool(card.get('ma60_rising') and c_price > c_ma60 and _n is not None and 0 <= _n <= 5 and 0 < c_vol_ratio <= 1.0)
     if "查3." in cmd:
+        from pe_quality import problem, strict_enabled
+        if strict_enabled() and 'pe_quality' in card and problem(card['pe_quality']):   # 【R76】候選策略，預設關
+            return False
         # 價值投資與循環：價值分數≥60、非地雷、營收年增率近 3 月比前 3 月改善≥5 個百分點（循環回升）
         return bool(int(card.get('value_score', 0) or 0) >= 60 and not card.get('landmine') and card.get('rev_cycle_up'))
     if "查4." in cmd:

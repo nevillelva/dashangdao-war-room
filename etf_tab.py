@@ -646,6 +646,15 @@ def _cached_prices(_sb, sym):
     return _load_prices(_sb, sym)
 
 
+def _qc_readable(sb):
+    """【R76】load_qc_rows 讀取失敗時回空清單（回測端保守處理），畫面要另外知道是「讀不到」不是「沒有」。"""
+    try:
+        sb.table("etf_price_qc").select("symbol").limit(1).execute()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def _cached_qc_raw(_sb, role=None):   # role 進快取鍵
     """【2026-10-13】價格跳動查證所需資料（大幅跳動清單、官方分割、除息、人工查證結果），15 分鐘讀一次。
@@ -654,7 +663,7 @@ def _cached_qc_raw(_sb, role=None):   # role 進快取鍵
         jr = QC.load_jump_rows(_sb)
         return {"jumps": jr, "splits": QC.load_splits(_sb), "divs": QC.load_divs(_sb, [r["symbol"] for r in jr]),
                 "qc": QC.load_qc_rows(_sb), "foreign": QC.load_foreign_symbols(_sb),
-                "no_trade": QC.load_no_trade(_sb)}
+                "no_trade": QC.load_no_trade(_sb), "qc_read_ok": _qc_readable(_sb)}
     except Exception:  # noqa: BLE001
         return None
 
@@ -833,6 +842,21 @@ def render_etf_tab(sb):
         st.warning(f"有 {_n_old} 檔 ETF 的現價日期比最新日早超過 7 天（現價來源未更新），以這些現價算出的張數與殖利率僅供參考。")
     st.caption(f"資料更新：現價（最新一檔） {last_upd or '—'}｜ETF {len(master)} 檔、配息事件 {len(events)} 筆。"
                "配息為「過去實際配息」推算，**不代表未來會配相同金額**；發放日若資料源沒提供，以該檔歷史「除息→發放」天數中位數估算（標示「估」）。")
+
+    # 【R76】價格／缺價／同步／QC 一次看清楚；讀取失敗與沒有紀錄分開
+    import ui_status
+    try:
+        _sync = _price_state(sb)
+    except Exception:  # noqa: BLE001
+        _sync = None
+    _qraw = _cached_qc_raw(sb, is_admin())
+    _qpend = None if _qraw is None or not _qraw.get("qc_read_ok", True) else QC.pending_by_symbol(_qraw["jumps"], QC.build_ctx(
+        _qraw["jumps"], _qraw["splits"], _qraw["divs"], _qraw["qc"],
+        _wide_symbols(master, name_map) | set(_qraw.get("foreign") or ()), _qraw.get("no_trade")))
+    _es = ui_status.etf_status(master, _sync, _qpend, today)
+    with st.expander("📋 ETF 資料狀態（現價、缺價、同步、QC）", expanded=_sync is None or _qpend is None):
+        for _k, _bad in (("price", False), ("sync", _sync is None), ("qc", _qpend is None)):
+            (st.error if _bad else st.caption)(ui_status.etf_lines(_es)[_k])
 
     # 【P3｜2026-10-12】貼上公告：老闆手動複製，系統解析＋核對事件表後才寫入（不自動抓取網頁）
     if is_admin():
