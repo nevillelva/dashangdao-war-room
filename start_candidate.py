@@ -86,7 +86,8 @@ def main():
     a = ap.parse_args()
     if subprocess.run([sys.executable, "-c", "import streamlit, supabase, yfinance"], capture_output=True).returncode:
         sys.exit("缺少套件：請先用 Python 3.11 安裝 requirements.txt。")
-    p, pins, root, build = launch(a.scenario, a.port, a.strict_pe,\n                                  extra=("--server.enableCORS", "false", "--server.enableXsrfProtection", "false") if a.codespaces else ())
+    p, pins, root, build = launch(a.scenario, a.port, a.strict_pe,
+                                  extra=("--server.enableCORS", "false", "--server.enableXsrfProtection", "false") if a.codespaces else ())
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     print(f"候選版 {build}｜情境 {a.scenario}｜合成資料\n網址 http://127.0.0.1:{a.port}\n管理者登入碼 {pins['admin']}\n唯讀登入碼   {pins['viewer']}\n"
           f"伺服器日誌 {os.path.join(root, 'server.log')}\nCtrl+C 結束", flush=True)
