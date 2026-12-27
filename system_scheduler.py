@@ -2223,6 +2223,8 @@ def compute_full_signal_for(symbol, fm_token="", sb=None):
     # 【R98續106修改】compute_landmine_flag()現在回傳dict（不再是單純bool），
     # 順便把fetch_pe_history()抓到的pe_hist_df跟算好的PE評分delta一起帶出來，
     # 下面value_score區塊直接複用，不用為了同一份歷史PE資料再打一次FinMind。
+    from pe_quality import describe_pe_history
+    _pe_quality_shared = describe_pe_history(None)
     landmine = False
     _pe_hist_df_shared = None
     _pe_score_delta_shared = 0
@@ -2232,6 +2234,7 @@ def compute_full_signal_for(symbol, fm_token="", sb=None):
         landmine = _landmine_result['landmine']
         _pe_hist_df_shared = _landmine_result['pe_hist_df']
         _pe_score_delta_shared = _landmine_result['score_delta']
+        _pe_quality_shared = _landmine_result.get('pe_quality') or _pe_quality_shared
     except Exception as e:
         print(f"[compute_full_signal_for] {symbol} 地雷警訊計算失敗，本次評分不含此因子："
               f"{type(e).__name__}: {e}")
@@ -2446,6 +2449,7 @@ def compute_full_signal_for(symbol, fm_token="", sb=None):
             "inst_missing": inst_feat["inst_missing"], "inst_date": inst_feat["inst_date"],
             **_price_freshness(hist, _price_source != 'historical_close'),
             "rev_yoy": rev_feat["rev_yoy"], "landmine": landmine,
+            "pe_quality": _pe_quality_shared,
             # 【2026-10-17】查指令名實相符所需特徵（與回測同一個函式）
             "rev_mom": rev_feat["rev_mom"], "rev_cycle_up": _wc.rev_cycle_up(_rev_yoys),
             **_wc.compute_rule_features(hist),
@@ -12389,7 +12393,7 @@ def stage_tail_entry(sb):
                 }).eq("id", p["id"]).execute()
                 data_blocked += 1
                 continue
-            if sig.get("price_stale"):        # 沒有當日價：保留掛單（隔天由有效期取消），不以舊收盤價成交
+            if sig.get("price_stale") or sig.get("hist_gap"):  # 現價過期或日K不完整：保留掛單，不執行新進場
                 price_blocked += 1
                 continue
             real_entry_price = sig["price"]

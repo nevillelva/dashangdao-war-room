@@ -161,9 +161,24 @@ def archive_missing(sb, store):
     """把資料庫裡還沒封存的每日報告全部封存並回讀校驗（以資料庫實際內容為準；先前失敗的日子一併補上）。回傳新封存的路徑。"""
     store.ensure_bucket()
     have = {p for p, _ in store.list("paper_daily")}
-    done = lambda rep: _slimmed(rep) or F.archive_path(rep) in have
-    todo = [r["report"] for r in _newest(sb, done) if not done(r["report"])]
-    return [F.archive(store, rep)["path"] for rep in reversed(todo)]
+    done = []
+    # 歷史檢討可合法補正，不能由較新一頁已封存推論舊頁也沒有變動。
+    for row in _all_rows(sb):
+        rep = row["report"]
+        sec = rep.get("前瞻") or {}
+        if sec.get("帳封存"):
+            # 瘦身只移走累積帳；新封存仍須包含完整帳，才能獨立還原。
+            original = F.restore(store, sec["帳封存"]["path"])
+            original_sec = original.get("前瞻") or {}
+            if (original.get("日期") != rep["日期"] or not original_sec.get("帳") or
+                    any(sec.get(k) != original_sec.get(k) for k in ("版本", "口徑鎖", "訊號來源", "起算日", "輸入摘要"))):
+                raise LedgerError(f"{rep['日期']} 瘦身封存與帳本不符，不封存")
+            rep = {**rep, "前瞻": {**{k: v for k, v in sec.items() if k != "帳封存"}, "帳": original_sec["帳"]}}
+        path = F.archive_path(rep)
+        if path not in have:
+            done.append(F.archive(store, rep)["path"])
+            have.add(path)
+    return done
 
 
 def slim(sb, store, keep=KEEP_FULL):

@@ -4893,7 +4893,7 @@ def compute_landmine_flag(symbol, curr_price, rev_yoy, f_5d, token=None, pe_year
     任何一段資料抓不到，保守回傳landmine=False（不誤判成地雷，也不假裝
     有地雷警訊），不中斷呼叫端的整體評分流程。
     """
-    from pe_quality import describe_pe_history, strict_enabled
+    from pe_quality import describe_pe_history, strict_enabled, problem
     quality = describe_pe_history(None)
     _empty_result = {'landmine': False, 'percentile': None, 'pe': None, 'eps': None,
                      'pe_hist_df': None, 'score_delta': 0, 'pe_quality': quality}
@@ -4908,7 +4908,7 @@ def compute_landmine_flag(symbol, curr_price, rev_yoy, f_5d, token=None, pe_year
         valid_pe = valid_pe[valid_pe > 0]
         if valid_pe.empty or curr_price <= 0:
             return {**_empty_result, 'pe_hist_df': pe_hist_df}
-        if strict_enabled() and quality['status'] != 'usable':   # 【R76】候選策略，預設關；下游以 pe_quality 判讀為「無法判定」
+        if strict_enabled() and problem(quality) is not None:   # 【R77】候選策略亦阻擋過期 PE；預設關維持舊策略
             return {**_empty_result, 'pe_hist_df': pe_hist_df}
 
         latest_per = float(valid_pe.iloc[-1])
@@ -9200,9 +9200,9 @@ def compute_valuation_river(symbol, token, years=3):
         'p20': float(_s.quantile(0.2)), 'p40': float(_s.quantile(0.4)),
         'p60': float(_s.quantile(0.6)), 'p80': float(_s.quantile(0.8)),
     }
-    from pe_quality import describe_pe_history
+    from pe_quality import describe_pe_history, problem
     quality = describe_pe_history(_pe_hist_df)
-    if quality['status'] != 'usable':   # 【R76】最新一筆不可用時，不拿較早的值當「目前」
+    if problem(quality) is not None:   # 【R77】最新一筆不可用或過期，不當作目前估值
         return {'series': _s, 'thresholds': thresholds, 'verdict': '無法判定',
                 'today_pe': None, 'n_days': len(_s), 'pe_quality': quality}
     today_pe = float(_s.iloc[-1])
@@ -9543,7 +9543,7 @@ def evaluate_single_condition(cmd, card, c_sources=None, selected_k_patterns=Non
         return bool(card.get('ma60_rising') and c_price > c_ma60 and _n is not None and 0 <= _n <= 5 and 0 < c_vol_ratio <= 1.0)
     if "查3." in cmd:
         from pe_quality import problem, strict_enabled
-        if strict_enabled() and 'pe_quality' in card and problem(card['pe_quality']):   # 【R76】候選策略，預設關
+        if strict_enabled() and problem(card.get('pe_quality')):   # 【R76】候選策略，預設關
             return False
         # 價值投資與循環：價值分數≥60、非地雷、營收年增率近 3 月比前 3 月改善≥5 個百分點（循環回升）
         return bool(int(card.get('value_score', 0) or 0) >= 60 and not card.get('landmine') and card.get('rev_cycle_up'))
