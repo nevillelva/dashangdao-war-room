@@ -1,0 +1,30 @@
+name: R76 候選介面驗收（合成資料）
+
+# 只用合成資料、不使用任何 secrets。截圖與結果以 artifact 上傳。
+on:
+  pull_request:
+    paths: ['**.py', 'requirements.txt', '.github/workflows/r76_ui_acceptance.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt playwright
+      - run: python -m playwright install --with-deps chromium
+      - run: sudo apt-get install -y fonts-noto-cjk fonts-noto-color-emoji
+      - run: python test_r76_ui_app.py
+      - run: python r76_ui_acceptance.py candidate_out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r76-ui-screens
+          path: candidate_out

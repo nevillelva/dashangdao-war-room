@@ -11,3 +11,4 @@ tuning_out/
 .streamlit/secrets.toml
 ui_selftest_out/
 *.log
+candidate_out/

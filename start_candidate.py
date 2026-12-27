@@ -55,13 +55,13 @@ def build_id():
         return "未知（沒有 git）"
 
 
-def launch(scenario="gap", port=8501, strict=False, build=None):
+def launch(scenario="gap", port=8501, strict=False, build=None, extra=()):
     """啟動並回傳 (程序, 登入碼, 工作目錄, 版本)。呼叫端負責 stop()。"""
     root = tempfile.mkdtemp(prefix="warroom_candidate_")
     work, build = os.path.join(root, "app"), build or build_id()
     pins = prepare(HERE, work)
     p = subprocess.Popen([sys.executable, "-m", "streamlit", "run", "candidate_app.py", "--server.port", str(port), "--server.address", "127.0.0.1",
-                          "--server.headless", "true", "--server.fileWatcherType", "none"],
+                          "--server.headless", "true", "--server.fileWatcherType", "none", *extra],
                          cwd=work, env=child_env(os.environ, work, scenario, build, strict),
                          stdout=open(os.path.join(root, "server.log"), "w", encoding="utf-8"), stderr=subprocess.STDOUT)
     return p, pins, root, build
@@ -82,10 +82,11 @@ def main():
     ap.add_argument("--scenario", choices=("normal", "gap", "empty", "fail"), default="gap")
     ap.add_argument("--port", type=int, default=8501)
     ap.add_argument("--strict-pe", action="store_true", help="開啟本益比候選策略（會改變選股，預設關）")
+    ap.add_argument("--codespaces", action="store_true", help="在 GitHub Codespaces 的私人轉發網址後執行")
     a = ap.parse_args()
     if subprocess.run([sys.executable, "-c", "import streamlit, supabase, yfinance"], capture_output=True).returncode:
         sys.exit("缺少套件：請先用 Python 3.11 安裝 requirements.txt。")
-    p, pins, root, build = launch(a.scenario, a.port, a.strict_pe)
+    p, pins, root, build = launch(a.scenario, a.port, a.strict_pe,\n                                  extra=("--server.enableCORS", "false", "--server.enableXsrfProtection", "false") if a.codespaces else ())
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     print(f"候選版 {build}｜情境 {a.scenario}｜合成資料\n網址 http://127.0.0.1:{a.port}\n管理者登入碼 {pins['admin']}\n唯讀登入碼   {pins['viewer']}\n"
           f"伺服器日誌 {os.path.join(root, 'server.log')}\nCtrl+C 結束", flush=True)
