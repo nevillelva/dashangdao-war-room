@@ -63,7 +63,7 @@ def _sql(row):
     j = json.dumps(row["report"]).replace("'", "''")
     return (f"insert into public.{TABLE} (run_id, summary, report, created_at)\n"
             f"select '{row['run_id']}', '{row['summary']}', '{j}'::jsonb, '{row['created_at']}'\n"
-            f"where not exists (select 1 from public.{TABLE} where summary = '{row['summary']}');\n")
+            f"where not exists (select 1 from public.{TABLE} where summary = '{row['summary']}')\non conflict do nothing;\n")
 
 
 def main(argv):

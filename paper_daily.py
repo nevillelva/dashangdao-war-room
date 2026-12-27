@@ -500,23 +500,19 @@ def load_report(sb, day):
     return r[0]["report"] if r else None
 
 
-def save(sb, report, run_id=""):
-    """只寫私有表 ui_selftest_reports：同一檢討日覆寫同一列（重跑不重複），寫完回讀；不符就失敗。"""
+def save(sb, report, run_id="", base=None):
+    """只寫私有表 ui_selftest_reports：同一檢討日一列，由資料庫函式鎖定、比版次後寫入，再回讀；不符就失敗。
+
+    base＝計算報告「之前」取得的 paper_ledger.base()；含帳本的報告必須提供。資料庫未安裝保護時拒絕寫入。"""
+    import paper_ledger
     if getattr(sb, "read_only", False) or report.get("預覽"):
         raise RuntimeError("預覽不寫入")
     day = date.fromisoformat(report["日期"]).isoformat()
     json.dumps(report, allow_nan=False)
-    key = PREFIX + day
-    row = {"run_id": str(run_id), "summary": key, "report": report, "created_at": KEEP_CREATED_AT}
-    ids = _ids(sb, key)
-    if ids:
-        sb.table("ui_selftest_reports").update(row).eq("id", ids[0]).execute()
-        for extra in ids[1:]:
-            sb.table("ui_selftest_reports").delete().eq("id", extra).execute()
-    else:
-        sb.table("ui_selftest_reports").insert(row).execute()
-    if len(_ids(sb, key)) != 1 or load_report(sb, day) != json.loads(json.dumps(report)):
+    out = paper_ledger.put(sb, report, run_id, base)
+    if len(_ids(sb, PREFIX + day)) != 1 or load_report(sb, day) != json.loads(json.dumps(report)):
         raise RuntimeError("review write not verified")
+    return out
 
 
 def forward_section(sb, day, day_input, activation, today, closed):
@@ -526,7 +522,18 @@ def forward_section(sb, day, day_input, activation, today, closed):
         return pf.section(sb, day, day_input, activation, today, closed)
     except pf.A.ReplayNeeded as e:
         old = (load_report(sb, day) or {}).get("前瞻") or {}
-        return old if old.get("帳") else {"版本": pf.VERSION, "狀態": "拒絕推進", "原因": str(e)}
+        return old if old.get("帳") or old.get("狀態") == pf.ADVANCED else {"版本": pf.VERSION, "狀態": "拒絕推進", "原因": str(e)}
+
+
+def verify_closures(sb, days):
+    """人工填的臨時停市日若其實有成交行情，就拒絕：不可用「停市」跳過漏跑的交易日。"""
+    import paper_ledger
+    for d in sorted(days):
+        date.fromisoformat(d)
+        rows = sb.table("twse_market_snapshot").select("close_price,trading_volume").eq("trade_date", d).order("symbol").limit(1000).execute().data or []
+        n = sum(bool(num(r.get("close_price")) and num(r.get("trading_volume"))) for r in rows)
+        if n >= 100:
+            raise paper_ledger.LedgerError(f"{d} 有 {n} 檔成交行情，不是休市日，不得用臨時停市跳過")
 
 
 # ---------------------------------------------------------------- 呈現
@@ -610,7 +617,12 @@ def render(sb, st):
                 k = st.selectbox("逐筆檢討", range(len(allx)), format_func=lambda i: f"{allx[i]['代碼']} {allx[i]['名稱'] or ''}｜{allx[i]['狀態']}｜{allx[i]['類別']}", key="paper_review_pick")
                 st.dataframe([{"項目": a_, "內容": str(b_)} for a_, b_ in detail_rows(allx[k])], hide_index=True, width="stretch",
                              column_config={"內容": st.column_config.TextColumn(width="large")})
-            st.write(f"三帳前瞻｜{f.get('狀態', '尚未啟用')}｜起算日 {f.get('起算日') or '未啟用'}")
+            st.write(f"三帳前瞻｜{f.get('狀態', '尚未啟用')}｜起算日 {f.get('起算日') or '未啟用'}｜首個成功推進日 {f.get('首個成功推進日') or '尚無'}")
+            if f.get("原因"):
+                st.warning(f"三帳未推進：{f['原因']}")
+            if f.get("資料警示"):
+                st.warning(f"三帳有 {len(f['資料警示'])} 筆持倉凍結或缺價，期間不判出場、不估值")
+                st.dataframe(f["資料警示"], hide_index=True, width="stretch")
             if f.get("彙總"):
                 st.dataframe(list(f["彙總"].values()), hide_index=True, width="stretch")
             st.write("近 90 日已平倉策略")
@@ -634,7 +646,7 @@ def main():
     """
     import os
     from supabase import create_client
-    import paper_forward as pf
+    import paper_ledger
     env = lambda k: os.environ.get(k, "").strip()
     today = datetime.now(TZ).date().isoformat()
     day = env("REVIEW_DAY") or (datetime.now(TZ) - timedelta(hours=23)).date().isoformat()
@@ -643,7 +655,8 @@ def main():
         return 0
     try:
         import tw_calendar
-        closed = tw_calendar.CLOSED | {x for x in env("FORWARD_CLOSED").split(",") if x}   # 臨時停市（颱風假）
+        extra = {x.strip() for x in env("FORWARD_CLOSED").split(",") if x.strip()}         # 臨時停市（颱風假）
+        closed = tw_calendar.CLOSED | extra
         if int(day[:4]) not in tw_calendar.CLOSED_YEARS:
             print(f"警示：休市日曆未涵蓋 {day[:4]} 年，請補官方開休市日期表；本次不執行")
             return 2
@@ -652,6 +665,8 @@ def main():
             return 0
         sb = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_KEY"])
         write = env("REVIEW_WRITE") == "1"
+        verify_closures(sb, extra)
+        basis = paper_ledger.base(sb, day) if write else None      # 沒裝資料庫保護就在這裡停；基準必須早於任何帳本讀取
         if not write:
             sb = ReadOnly(sb)
         r = collect(sb, day)
@@ -679,10 +694,16 @@ def main():
             with open(env("REVIEW_OUT"), "w", encoding="utf-8") as f:
                 json.dump(r, f, ensure_ascii=False, indent=1)
         if write:
-            save(sb, r, env("GITHUB_RUN_ID"))
+            save(sb, r, env("GITHUB_RUN_ID"), base=basis)
             if env("REVIEW_ARCHIVE") == "1":
                 import db_archive
-                print(f"封存 {pf.archive(db_archive.storage_from_env(), r)['path']}")   # 路徑只含日期與內容雜湊；還原時需要
+                store = db_archive.storage_from_env()
+                for path in paper_ledger.archive_missing(sb, store):      # 含先前封存失敗的日子；路徑只含日期與內容雜湊
+                    print(f"封存 {path}")
+                print(f"舊列瘦身 {len(paper_ledger.slim(sb, store)['slimmed'])} 列")
+    except paper_ledger.LedgerError as e:                             # 訊息只含日期與原因
+        print(f"每日檢討未寫入：{e}")
+        return 1
     except Exception as e:  # noqa: BLE001
         print(f"每日檢討失敗：{type(e).__name__}")
         return 1

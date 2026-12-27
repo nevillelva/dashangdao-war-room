@@ -244,6 +244,8 @@ def build_card_text_report(c):
     【V160 B#12】把整張戰卡轉成純文字報告，供一鍵複製貼到外部AI分析。
     包含三大戰區所有關鍵數據。
     """
+    from pe_quality import landmine_view
+    _lm = landmine_view(c)
     lines = []
     lines.append(f"【{c.get('name')} ({c.get('code')}) 戰情快照】")
     lines.append(f"現價 {c.get('price')} | 漲跌 {c.get('gain')}% | 決策判定 {c.get('signal_text')}（評分{c.get('score')}）")
@@ -252,7 +254,7 @@ def build_card_text_report(c):
     lines.append(f"營收年增 {c.get('rev_yoy')}% ({c.get('rev_month')}) | 月增 {c.get('rev_mom')}%")
     lines.append(f"PE {c.get('pe')}（歷史百分位 {c.get('pe_percentile')}%）| EPS {c.get('eps')}")
     lines.append(f"便宜價 {c.get('cheap_price')} | 合理價 {c.get('fair_price')} | 樂觀價 {c.get('dream_price')} | 殖利率防守價 {c.get('def_price')}")
-    lines.append(f"殖利率 {c.get('div_yield')}% | 綜合價值分數 {c.get('value_score')} | 地雷 {'是' if c.get('landmine') else '否'}")
+    lines.append(f"殖利率 {c.get('div_yield')}% | 綜合價值分數 {c.get('value_score')} | {_lm['text']}（{_lm['reason']}）")
     lines.append("")
     lines.append("[第二戰區 技術防守]")
     lines.append(f"5MA {c.get('ma5')} | 20MA {c.get('ma20')} | 60MA {c.get('ma60')}")
@@ -1473,11 +1475,49 @@ def _pick_col(cols, must_all, must_none=()):
 def t86_net_columns(cols):
     """T86 CSV 表頭 → (外資, 投信, 自營商) 買賣超欄名。
     【R75】「外陸資買賣超股數(不含外資自營商)」同時含「自營商」「買賣超」，自營商欄必須排除含「外」的欄位。"""
-    f = _pick_col(cols, ['外陸資', '買賣超']) or _pick_col(cols, ['外資', '買賣超'], ['自營'])
-    t = _pick_col(cols, ['投信', '買賣超'])
-    d = (_pick_col(cols, ['自營商', '買賣超'], ['外', '自行買賣', '避險'])
-         or _pick_col(cols, ['自營商', '買賣超'], ['外']))
+    def unique(predicate):
+        matches = [c for c in cols if predicate(str(c))]
+        return matches[0] if len(matches) == 1 else None
+    f = unique(lambda c: '外陸資' in c and '買賣超' in c)
+    if f is None:
+        f = unique(lambda c: '外資' in c and '買賣超' in c and '自營' not in c)
+    t = unique(lambda c: '投信' in c and '買賣超' in c)
+    d = unique(lambda c: '自營商' in c and '買賣超' in c
+               and not any(word in c for word in ('外', '自行買賣', '避險')))
     return f, t, d
+
+
+def t86_import_rows(df, file_date, code_col, f_col, t_col, d_col):
+    """Validate the whole file before either local or cloud writes. Share units stay integer."""
+    from datetime import date
+    from decimal import Decimal, InvalidOperation
+    date.fromisoformat(file_date)
+    if not all((code_col, f_col, t_col, d_col)) or len(set(df.columns)) != len(df.columns):
+        raise ValueError("法人合計欄位缺漏或重複")
+    # pandas mangles duplicate CSV headers as '.1'; reject those before selecting values.
+    if any(re.search(r"\.\d+$", str(c)) for c in df.columns):
+        raise ValueError("CSV 欄位重複或不明")
+    def lots(value):
+        try:
+            number = Decimal(str(value).strip().replace(',', ''))
+        except InvalidOperation:
+            raise ValueError("法人數值無效") from None
+        if not number.is_finite() or number != number.to_integral_value():
+            raise ValueError("法人數值缺漏或非整數股數")
+        return int(number / 1000)
+    rows, seen = [], set()
+    for _, row in df.iterrows():
+        code = str(row[code_col]).strip()
+        if len(code) != 4 or not code.isdigit():
+            continue  # ETF、權證及合計列不屬此匯入母體。
+        if code in seen:
+            raise ValueError("證券代號重複")
+        seen.add(code)
+        rows.append((file_date, code, lots(row[f_col]), lots(row[t_col]), lots(row[d_col])))
+    if not rows:
+        raise ValueError("沒有有效普通股資料")
+    return rows
+
 
 
 def _detect_mops_industry(cols):
@@ -3863,15 +3903,21 @@ def sb_save_user_state(payload):
 
 def sb_load_user_state():
     """從 Supabase 讀回使用者狀態；未啟用或查無資料回 None。"""
+    return _load_user_state()[1]
+
+
+def _load_user_state():
+    """【R76】回傳 (狀態, 內容)。狀態 ok／empty／error：讀取失敗不可以跟「沒有存過」混在一起。"""
     def _do():
         return SUPABASE_CONN.table("user_state").select("state_value").eq("state_key", USER_STATE_KEY).limit(1).execute()
     ok, res = _sb_safe(_do)
     if ok and res is not None and getattr(res, "data", None):
         try:
-            return res.data[0]["state_value"]
+            v = res.data[0]["state_value"]
+            return ("ok", v) if isinstance(v, dict) and v else ("empty", None)
         except Exception:
-            return None
-    return None
+            return "error", None
+    return ("empty" if ok and res is not None else "error"), None
 
 
 def sb_get_data_cache(cache_key):
@@ -4265,11 +4311,12 @@ def compute_and_store_industry_pe(cards, stock_to_ind, min_members=5):
     篩選條件是「使用者想看哪些」，跟「這檔股票該不該算進同業統計」是兩件事）。
     stock_to_ind：代號→產業分類字典（來自既有的 fetch_industry_map）。
     """
+    from pe_quality import problem as _pe_problem
     from collections import defaultdict
     by_ind = defaultdict(list)
     for c in cards:
         code = c.get('code', '')
-        pe = c.get('pe')
+        pe = None if _pe_problem(c.get('pe_quality')) else c.get('pe')   # 【R76】用較早本益比反推的不算進同業
         ind = stock_to_ind.get(code)
         if ind and pe and pe > 0:
             by_ind[ind].append(pe)
@@ -5798,6 +5845,9 @@ def build_valuation(info, curr_price, rev_yoy, f_5d, cash_div, pe_hist_df=None):
     # yfinance一個來源，FinMind成功時info是空字典導致eps永遠0。改成缺值
     # 時退回用pe_hist_df反推(現價÷最新PER)。
     eps = safe_float(info.get('trailingEps', 0)) if info else 0.0
+    from pe_quality import describe_pe_history
+    quality = describe_pe_history(pe_hist_df)   # 【R76】只描述來源，不改分數與旗標
+    eps_source = 'trailing' if eps > 0 else 'none'
     if eps <= 0 and pe_hist_df is not None and not pe_hist_df.empty and 'PER' in pe_hist_df.columns:
         try:
             _per_df = pe_hist_df.dropna(subset=['PER'])
@@ -5808,6 +5858,7 @@ def build_valuation(info, curr_price, rev_yoy, f_5d, cash_div, pe_hist_df=None):
                 _latest_per = float(_per_df['PER'].iloc[-1])
                 if _latest_per > 0:
                     eps = round(curr_price / _latest_per, 2)
+                    eps_source = 'pe_inverse'
         except Exception:
             pass   # 反推失敗就維持eps=0，呼叫端原本就有「無正EPS」的正確退回行為
     pe = round(curr_price / eps, 1) if eps > 0 and curr_price > 0 else 0.0
@@ -5880,7 +5931,8 @@ def build_valuation(info, curr_price, rev_yoy, f_5d, cash_div, pe_hist_df=None):
             'pe_p25': pe_p25, 'pe_p50': pe_p50, 'pe_p75': pe_p75, 'pe_hist_ok': pe_hist_ok,
             'fair_price': fair_price, 'dream_price': dream_price, 'cheap_price': cheap_price,
             'def_price': def_price, 'value_score': score, 'landmine': landmine,
-            'pe_extreme': pe_extreme, 'div_y': round(div_y, 2)}
+            'pe_extreme': pe_extreme, 'div_y': round(div_y, 2),
+            'pe_quality': quality, 'eps_source': eps_source}
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -6178,8 +6230,9 @@ def hydrate_state_from_cloud():
     雲端有資料就用雲端的（較新、跨裝置一致）；雲端沒有就維持本機 JSON 載入的結果。
     """
     if not SUPABASE_ENABLED:
+        st.session_state['cloud_hydrate_status'] = 'disabled'
         return False
-    cloud = sb_load_user_state()
+    st.session_state['cloud_hydrate_status'], cloud = _load_user_state()
     if not cloud or not isinstance(cloud, dict):
         return False
     # 【R95續23】股票代號dict如果帶$前綴髒污，會讓後續每個用到代號的地方
@@ -6257,7 +6310,7 @@ VIEWER_PUBLIC_COLUMNS = {
     "market_signal_snapshot": _c("trade_date symbol score reasons created_at"),
     "smart_money_candidates": _c("id trade_date symbol patterns turnover_pct vol_ratio_5d created_at trading_value inst_net_5d foreign_streak "
                                  "trust_streak shares above_ma20 above_ma60 broke_20d_high rev_yoy"),
-    "overnight_scan_results": _c("symbol scan_date matched_commands score name price card_snapshot sig"),
+    "overnight_scan_results": _c("symbol scan_date matched_commands score name price card_snapshot sig peq"),
     "premarket_outcome": _c("brief_date symbol category direction score close_prev ret_1d ret_5d updated_at"),
     "financial_health_snapshot": _c("id symbol scan_quarter scan_date quarter_date gross_margin roe cash_quality cash_quality_note created_at "
                                     "updated_at debt_ratio interest_coverage free_cash_flow risk_score risk_level current_ratio"),
@@ -6426,11 +6479,11 @@ def _redact_brief(row):
 # 【R66】戰卡是整包 JSON：唯讀只拿列明的欄位；巢狀內容再剔除持倉／成本類鍵；釘選標籤一律換掉。
 CARD_PUBLIC_KEYS = _c("""above_all_ma atk_zone atr_val bb_upper bias_val big_holder big_holder_date buffer_pct
     cheap_price closing_strength code color_border d_buy d_val day_trader_ratio day_trading def_line def_price
-    detected_patterns disposal_risk div_display div_yield dream_price eps error f_10d f_10d_pct f_5d f_5d_pct f_buy
+    detected_patterns disposal_risk div_display div_yield dream_price eps eps_source error f_10d f_10d_pct f_5d f_5d_pct f_buy
     f_pct f_vwap fair_price future gain has_margin hi20_break high_20 high_today intraday_str is_first_red is_red
     is_yesterday_strong k_val kd_cross_today kdj_str landmine latest_db_date limit_up_close low_today ma20 ma5 ma60
     ma60_rising ma_converge_prev macd_color macd_str manual_div_mode manual_mode margin_diff margin_regime mf_cost
-    mkt_bull name near_ma20_pct ok open_today past pe pe_extreme pe_hist_ok pe_p25 pe_p50 pe_p75 pe_percentile
+    mkt_bull name near_ma20_pct ok open_today past pe pe_extreme pe_hist_ok pe_p25 pe_p50 pe_p75 pe_percentile pe_quality
     prev_close price price_date price_is_stale pullback_health reason reasons rebound_health records rev_cycle_up
     rev_mom rev_month rev_ok rev_yoy rsi_dual rsi_val score season_end_warning signal_bg signal_text sparkline_html
     t_10d t_10d_pct t_5d t_5d_pct t_buy t_pct t_vwap today_up trail_active trail_stop trend_gate trend_regime uptrend

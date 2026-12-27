@@ -164,6 +164,8 @@ from warroom_core import (
 # 39個純函式（零全域依賴/零跨函式呼叫/零st.*依賴，逐一用co_names驗證過）
 # 搬到獨立檔案，減少單一檔案行數。詳見dashangdao_helpers.py開頭說明。
 import dashangdao_helpers
+import pe_quality
+import ui_status
 import broker_style as _bstyle   # 分點型態分類（純函式；排程端同一份）
 from safe_html import esc        # 外部文字（名稱、新聞、分點名等）放進 HTML 前跳脫
 dashangdao_helpers.install_viewer_guards()   # 【資安補強】viewer 唯讀防護（UI 層）
@@ -178,7 +180,7 @@ from dashangdao_helpers import (
     _fmt_pullback_health, _fmt_rebound_health, _fmt_trend_regime_tag,
     _fmt_order_book_pressure, _fmt_today_liquidity, _fmt_day_trader_and_margin, _fmt_official_open_data,
     _fmt_vwap_position, _fmt_daytrade_verdict_banner, _fmt_broker_style_block, _fmt_events_block, broker_style_short_text, _fmt_main_force_cost, _fmt_vwap,
-    _pick_col, t86_net_columns, _detect_mops_industry, build_backtest_advice, assess_filter_stability,
+    _pick_col, t86_net_columns, t86_import_rows, _detect_mops_industry, build_backtest_advice, assess_filter_stability,
     # 【R98續110第二輪，這批因為第一輪已解決部分依賴而變得可搬】
     _classify_dividend_date, _clean_symbol_keyed_dict, _fmt_daytrade_summary,
     _format_live_date_human, get_intraday_projection, summarize_calibration_by_broker, BlockTimer,
@@ -2773,6 +2775,7 @@ def calculate_signals_worker(symbol, config, ctx=None):
         "pe_percentile": val['pe_percentile'], "pe_p25": val['pe_p25'], "pe_p50": val['pe_p50'],
         "pe_p75": val['pe_p75'], "pe_hist_ok": val['pe_hist_ok'], "pe_extreme": val['pe_extreme'],
         "value_score": val['value_score'], "landmine": val['landmine'],
+        "pe_quality": val['pe_quality'], "eps_source": val['eps_source'],   # 【R76】戰卡、地雷顯示要靠它判「無法判定」
         "is_first_red": is_first_red, "is_yesterday_strong": is_yesterday_strong,
         # 【2026-10-17】查指令名實相符所需特徵（與排程、回測同一個函式）
         **_wc.compute_rule_features(hist),
@@ -2928,6 +2931,11 @@ def render_stock_card_ui(c, is_portfolio=False, profit=0, roi=0, ent_p=0):
     if _wtg.get('warning_triggered'):
         k_tags += ("<span class='m-tooltip k-tag' style='background:#4a1f00; color:#ffab70;'>📅 週線長期持股警示"
                    f"<span class='m-tooltiptext'>{esc(_wtg.get('reason', ''))}</span></span>")
+
+    _lm = pe_quality.landmine_view(c)   # 【R76】無法判定要講出來，不能因為沒有警告標籤就像是安全
+    if _lm["state"] in ("unknown", "warning_unverified"):
+        k_tags += (f"<span class='m-tooltip k-tag' style='background:#333; color:#ddd;'>{'❓ 地雷無法判定' if _lm['state'] == 'unknown' else '⚠️ 依較早本益比'}"
+                   f"<span class='m-tooltiptext'>{esc(_lm['reason'])}。來源沒有說明原因，本站不推論是否虧損；沒有警告不代表安全。</span></span>")
 
     # 【V159 新增】PE百分位極端值提示：跟地雷不同，不要求基本面轉差，
     # 純粹標示「估值已經遠離自己3年常態」，常見於重大題材重估行情。
@@ -3117,11 +3125,17 @@ def render_stock_card_ui(c, is_portfolio=False, profit=0, roi=0, ent_p=0):
         # 【R95修復】eps<=0時原本假裝「樣本不足，退回估算」，但build_
         # valuation根本不會算fair/dream_price，改成講真正原因：無正EPS，
         # 本益比法本身就不適用。
-        pe_html = f"PE <strong style='color:#fff;'>{pe_txt}</strong> <span style='color:#888; font-size:11px;'>(無正EPS，本益比法不適用)</span>{_peer_txt}"
-        tooltip_cheap = "<span class='m-tooltiptext'>公司目前無正EPS（虧損或無獲利資料），本益比估價法不適用，暫無法算出便宜價。</span>"
-        tooltip_fair = "<span class='m-tooltiptext'>公司目前無正EPS（虧損或無獲利資料），本益比估價法不適用，暫無法算出合理價。</span>"
-        tooltip_dream = "<span class='m-tooltiptext'>公司目前無正EPS（虧損或無獲利資料），本益比估價法不適用，暫無法算出樂觀價。</span>"
+        pe_html = f"PE <strong style='color:#fff;'>{pe_txt}</strong> <span style='color:#888; font-size:11px;'>(沒有可用的EPS／本益比，無法判定)</span>{_peer_txt}"
+        tooltip_cheap = "<span class='m-tooltiptext'>來源沒有可用的正 EPS 或本益比；沒有說明原因，本站無法判定是否虧損，暫時算不出便宜價。</span>"
+        tooltip_fair = "<span class='m-tooltiptext'>來源沒有可用的正 EPS 或本益比；沒有說明原因，本站無法判定是否虧損，暫時算不出合理價。</span>"
+        tooltip_dream = "<span class='m-tooltiptext'>來源沒有可用的正 EPS 或本益比；沒有說明原因，本站無法判定是否虧損，暫時算不出樂觀價。</span>"
         cheap_txt = "—"
+
+    _pe_why = pe_quality.problem(c.get('pe_quality'))
+    if _pe_why:   # 【R76】目前這個 PE 若是用較早的本益比反推，要標出來
+        _pe_src = {"trailing": "PE 由 yfinance 的 EPS 計算；", "pe_inverse": "PE 由較早的本益比反推，不是目前值；"}.get(c.get('eps_source'), "")
+        pe_html += (f" <span class='m-tooltip' style='color:#ffab70; font-size:11px;'>❓ 官方本益比無法判定"
+                    f"<span class='m-tooltiptext'>{esc(_pe_src + pe_quality.pe_text(c.get('pe_quality')))}</span></span>")
 
     tooltip_defp = (f"<span class='m-tooltiptext'>現金股利 ÷ {int(YIELD_DEF_RATE*100)}%殖利率回推的防守價。"
                     f"現價跌破此價時，長線存股資金通常會進場承接，具一定支撐意義。</span>")
@@ -3456,34 +3470,28 @@ def process_twse_csv(uploaded_files):
     for file_bytes in uploaded_files:
         raw_bytes = file_bytes.getvalue()
         try:
-            decoded_content = raw_bytes.decode('big5', errors='ignore')
-        except Exception:
+            decoded_content = raw_bytes.decode('big5')
+        except UnicodeDecodeError:
+            st.warning("⚠️ T86 檔案編碼無效，跳過此檔")
             continue
         try:
             first_line = decoded_content.split('\n')[0]
             date_match = re.search(r'(\d+)年(\d+)月(\d+)日', first_line)
-            file_date = (f"{int(date_match.group(1)) + 1911}-{date_match.group(2).zfill(2)}-{date_match.group(3).zfill(2)}"
-                         if date_match else get_last_trading_date())
+            if date_match is None:
+                raise ValueError("檔案缺少明確資料日期")
+            file_date = f"{int(date_match.group(1)) + 1911}-{date_match.group(2).zfill(2)}-{date_match.group(3).zfill(2)}"
 
-            df = pd.read_csv(io.StringIO(decoded_content), skiprows=1, thousands=',')
+            df = pd.read_csv(io.StringIO(decoded_content), skiprows=1, thousands=',', dtype=str)
             cols = list(df.columns)
 
             code_col = _pick_col(cols, ['代號'])
             f_col, t_col, d_col = t86_net_columns(cols)
 
-            if not code_col or not f_col:
+            if not all((code_col, f_col, t_col, d_col)):
                 st.warning(f"⚠️ 欄位辨識失敗，跳過此檔（可辨識欄位：{cols[:6]}…）")
                 continue
 
-            batch_args = []
-            for _, row in df.iterrows():
-                code = str(row[code_col]).strip()
-                if len(code) == 4 and code.isdigit():
-                    # safe_float 已修復負號，賣超才不會被誤記成買超
-                    f_buy = int(safe_float(row[f_col]) / 1000)
-                    t_buy = int(safe_float(row[t_col]) / 1000) if t_col else 0
-                    d_buy = int(safe_float(row[d_col]) / 1000) if d_col else 0
-                    batch_args.append((file_date, code, f_buy, t_buy, d_buy))
+            batch_args = t86_import_rows(df, file_date, code_col, f_col, t_col, d_col)
 
             with DB_LOCK:
                 # 【R95修復】margin原本硬寫0.0，這批T86資料沒有融資欄位，
@@ -3957,10 +3965,8 @@ with st.sidebar:
     if not SUPABASE_ENABLED:
         st.caption("☁️ 雲端還原：⚠️ 未連線（Supabase沒接上，清單只存在本機，"
                   "容器重啟/重新部署會清空）")
-    elif st.session_state.get('cloud_hydrated'):
-        st.caption("☁️ 雲端還原：✅ 成功")
-    else:
-        st.caption("☁️ 雲端還原：⚠️ 失敗或雲端目前沒有存過資料")
+    else:   # 【R76】讀取失敗、沒有存過、成功分開講
+        st.caption(ui_status.hydrate_text(st.session_state.get('cloud_hydrate_status'), is_admin()))
     if st.button("☁️ 重新從雲端還原持倉/雷達/觀察清單" if is_admin() else "🔄 重新整理公開觀察清單", width="stretch"):
         _hydrated = hydrate_state_from_cloud()
         st.session_state['cloud_hydrated'] = _hydrated
@@ -5407,7 +5413,40 @@ if nav_section == "早盤情報":
         st.error(f"早盤情報分頁載入失敗：{type(_pm_e).__name__}: {_pm_e}")
     st.stop()
 
+@st.cache_data(ttl=600, show_spinner=False)
+def _data_status_cached(_sb, days, role):   # role 進快取鍵：唯讀與管理者各自經過自己的讀取權限
+    state, rows = ui_status.fetch_data_status(_sb, list(days))
+    pe_state, pe_sum = "offline", None
+    if _sb is not None:
+        try:
+            _d = (_sb.table("twse_market_snapshot").select("trade_date").order("trade_date", desc=True).limit(1).execute().data) or []
+            pe_sum = ui_status.pe_market_summary(_wc.sb_fetch_all(
+                lambda: _sb.table("twse_market_snapshot").select("trade_date,symbol,pe,pb_ratio,dividend_yield,source,created_at")
+                .eq("trade_date", _d[0]["trade_date"]).order("symbol"))) if _d else None
+            pe_state = "ok"
+        except Exception as e:  # noqa: BLE001
+            pe_state = type(e).__name__
+    return state, rows, pe_state, pe_sum
+
+
+def _render_data_status():
+    state, rows, pe_state, pe_sum = _data_status_cached(SUPABASE_CONN, tuple(ui_status.recent_days(datetime.now(TAIPEI_TZ))), is_admin())
+    fn, msg = ui_status.data_headline(state, rows)
+    if fn != "caption":
+        getattr(st, fn)(msg)
+    with st.expander("📋 資料狀態（行情、法人、本益比）", expanded=False):
+        ui_status.render_data_status(st, state, rows)
+        if pe_state not in ("ok", "offline"):
+            st.error(f"上市本益比讀取失敗（{pe_state}）：來源錯誤，不代表沒有異常。")
+        elif pe_state == "ok":
+            st.caption(ui_status.pe_market_text(pe_sum))
+        if is_admin():
+            st.caption("本益比候選策略（最新不可用就不判地雷、查3 不放行）："
+                       + ("已開啟，僅限候選環境。" if pe_quality.strict_enabled() else "關閉，沿用正式策略：最新空白時仍以較早的本益比計算地雷旗標，畫面標示無法判定。"))
+
+
 st.title("🚀 作戰室 正式版 v1.0")
+_render_data_status()
 
 # 【R97移動，總指揮官確認：開盤前最重要的兩塊資訊要放最上面】原本這兩個
 # HUD區塊(大盤氣象+隔夜總經)排在9:30三關查詢/候選池/勝率報表這些面板
@@ -5964,7 +6003,7 @@ if SUPABASE_CONN is not None and not _uh.active():   # 【R71】整合入口頁�
             # 回來調整。
             try:   # 戰卡波段建議（signal_text）一起讀；舊資料／語法不支援時退回原欄位，不讓整區壞掉
                 _os_res = (SUPABASE_CONN.table("overnight_scan_results")
-                          .select("symbol,scan_date,matched_commands,price,score,name,sig:card_snapshot->>signal_text")
+                          .select("symbol,scan_date,matched_commands,price,score,name,sig:card_snapshot->>signal_text,peq:card_snapshot->pe_quality")
                           .order("scan_date", desc=True)
                           .order("score", desc=True).limit(3000).execute())
             except Exception as _sig_e:
@@ -6186,6 +6225,7 @@ if SUPABASE_CONN is not None and not _uh.active():   # 【R71】整合入口頁�
                 """
                 _tbl_rows = []
                 _any_q11 = any('查11' in c for r in rows for c in r.get('matched_commands', []))
+                _any_peq = any(r.get('peq') for r in rows)
                 for r in rows:
                     _in_radar = r['symbol'] in _existing_radar
                     _cmds = r.get('matched_commands', [])
@@ -6210,6 +6250,8 @@ if SUPABASE_CONN is not None and not _uh.active():   # 【R71】整合入口頁�
                         import ex_dividend_fill as _XF
                         _row_dict['近5年填息'] = (_XF.fmt_stock(_fill_map.get(r['symbol']))
                                               if any('查11' in c for c in _cmds) else '')
+                    if _any_peq:
+                        _row_dict['本益比品質'] = ui_status.scan_pe_cell(r)
                     _row_dict['建議'] = _action_now(r) + ('｜✅已在雷達' if _in_radar else '')
                     _tbl_rows.append(_row_dict)
                 if rows and all('tags' in r for r in rows):
@@ -6223,6 +6265,10 @@ if SUPABASE_CONN is not None and not _uh.active():   # 【R71】整合入口頁�
                                               for t_, r_ in zip(_tbl_rows, rows)], stack=True)   # 【R73】390 寬會整頁左右滑
                 else:
                     st.dataframe(pd.DataFrame(_tbl_rows), width="stretch", hide_index=True)
+                if rows and not _any_peq and any(str(c).startswith('查3.') for r in rows for c in r.get('matched_commands', [])):
+                    st.caption("❓ 這批掃描沒有本益比品質紀錄：查3 的「非地雷」只代表沒有觸發，無法確認當時的本益比是不是最新，不能當作安全。")
+                elif _any_peq:
+                    st.caption("本益比品質「無法判定」＝最新一筆空白、非正值、日期不明或衝突；來源沒有說明原因，本站不推論是否虧損，也不當作安全。")
                 if is_admin() and any('查4' in c for r in rows for c in r.get('matched_commands', [])):
                     _m = datetime.now(TAIPEI_TZ).date()
                     # 【2026-10-21】依 5 年全上市回測（cmd_playbook_bt，1,089 檔）改成看「季內位置」
@@ -8220,6 +8266,7 @@ if nav_section == "情報覆盤":
                                      horizontal=True, key="fh_screener_yield")
 
         if st.button("🔍 開始篩選", key="fh_screener_btn", width="stretch"):
+            st.session_state['fh_screener_err'] = st.session_state['fh_screener_mkt_err'] = None
             if SUPABASE_CONN is None:
                 st.warning("Supabase未連線，無法查詢。")
             else:
@@ -8229,6 +8276,14 @@ if nav_section == "情報覆盤":
                                      "debt_ratio,current_ratio,free_cash_flow,risk_score,risk_level")
                               .execute())
                     _fh_rows = _fh_all.data or []
+                    st.session_state['fh_screener_rows'] = _fh_rows
+                    st.session_state['fh_screener_mkt'] = {}
+                except Exception as _fh_scr_e:   # 【R76】來源失敗不可以變成「沒有符合的股票」
+                    _fh_rows = []
+                    st.session_state['fh_screener_err'] = type(_fh_scr_e).__name__
+                    st.session_state['fh_screener_rows'] = []
+                    st.session_state['fh_screener_mkt'] = {}
+                try:
                     _fh_syms = [r["symbol"] for r in _fh_rows]
                     _mkt_map = {}
                     if _fh_syms:
@@ -8242,16 +8297,13 @@ if nav_section == "情報覆盤":
                         if _latest_date_res.data:
                             _latest_trade_date = _latest_date_res.data[0]["trade_date"]
                             _mkt_res = (SUPABASE_CONN.table("twse_market_snapshot")
-                                       .select("symbol,close_price,dividend_yield,pe,pb_ratio")
+                                       .select("trade_date,symbol,close_price,dividend_yield,pe,pb_ratio,source")
                                        .eq("trade_date", _latest_trade_date)
                                        .in_("symbol", _fh_syms).execute())
                             _mkt_map = {r["symbol"]: r for r in (_mkt_res.data or [])}
-                    st.session_state['fh_screener_rows'] = _fh_rows
                     st.session_state['fh_screener_mkt'] = _mkt_map
                 except Exception as _fh_scr_e:
-                    st.warning(f"查詢失敗：{_fh_scr_e}")
-                    st.session_state['fh_screener_rows'] = []
-                    st.session_state['fh_screener_mkt'] = {}
+                    st.session_state['fh_screener_mkt_err'] = type(_fh_scr_e).__name__
 
         _fh_rows = st.session_state.get('fh_screener_rows')
         if _fh_rows is not None:
@@ -8261,6 +8313,12 @@ if nav_section == "情報覆盤":
             import fin_period as _fp
             _fp_today = datetime.now(TAIPEI_TZ).date()
             _n_stale = sum(1 for r in _fh_rows if _fp.status(r.get("quarter_date"), r["symbol"], _fp_today, TW_STOCK_NAMES.get(r["symbol"], ""))["code"] == "stale")
+            _fh_err, _mkt_err = st.session_state.get('fh_screener_err'), st.session_state.get('fh_screener_mkt_err')
+            _fs = ui_status.fin_summary(_fh_rows, _fp_today, TW_STOCK_NAMES)
+            if _mkt_err:
+                st.error(f"行情快照讀取失敗（{_mkt_err}）：現價、殖利率與本益比無法顯示；殖利率門檻也無法套用，不代表沒有符合的股票。")
+            if _fh_rows:
+                st.caption(f"更新狀態：最新 {_fs['current']}、下一季尚未到期限 {_fs['not_due']}、同步落後 {_fs['stale']}、未知 {_fs['unknown']}｜最近一次抓取 {_fs['last_scan'] or '未知'}")
             st.caption(f"法定期限已過、現在應有的最新財報季度：{_fp.required_quarter(_fp_today, '2330')}（一般公司）。"
                        f"已掃描 {len(_fh_rows)} 檔中 {_n_stale} 檔同步落後（本站尚未更新到該季；個別公司也可能延遲申報）。"
                        "資料來源：FinMind；抓取日見表內欄位，公司公告日本站未取得。")
@@ -8277,11 +8335,14 @@ if nav_section == "情報覆盤":
                 _dy = _mkt.get("dividend_yield")
                 if _yield_min is not None and (_dy is None or _dy < _yield_min):
                     continue
+                _pe_scr = pe_quality.describe_pe_history(pd.DataFrame([{**_mkt, "PER": _mkt.get("pe"), "PBR": _mkt.get("pb_ratio")}]) if _mkt else None)
                 _filtered.append({
                     "股票": f"{r['symbol']} {TW_STOCK_NAMES.get(r['symbol'], '')}",
                     "財務風險": f"{r.get('risk_score', '—')}分（{r.get('risk_level', '—')}）",
                     "殖利率%": _dy if _dy is not None else "—",
                     "現價": _mkt.get("close_price", "—"),
+                    "官方本益比": str(_pe_scr["latest_per"]) if _pe_scr["status"] == "usable" else "無法判定",
+                    "本益比資料日": _pe_scr["pe_data_date"] or "未核實",
                     "ROE%": r.get("roe", "—"),
                     "毛利率%": r.get("gross_margin", "—"),
                     "負債比%": r.get("debt_ratio", "—"),
@@ -8290,10 +8351,10 @@ if nav_section == "情報覆盤":
                     "抓取日": r.get("scan_date") or "—",
                     "狀態": _fp.status(r.get("quarter_date"), r["symbol"], _fp_today, TW_STOCK_NAMES.get(r["symbol"], ""))["label"],
                 })
-            if not _filtered:
-                st.info(f"目前系統已掃描範圍內（共{len(_fh_rows)}檔），沒有符合篩選條件的股票。"
-                       "可以放寬條件，或等排程繼續擴大掃描範圍。")
-            else:
+            _scr_msg = ui_status.screener_message(_fh_err, len(_fh_rows), len(_filtered))
+            if _scr_msg and not (_mkt_err and not _fh_err and _fh_rows):   # 行情失敗時上面已說明，不再說「沒有符合」
+                getattr(st, _scr_msg[0])(_scr_msg[1])
+            elif _filtered:
                 _filtered.sort(key=lambda x: (x["殖利率%"] if isinstance(x["殖利率%"], (int, float)) else -1),
                               reverse=True)
                 st.dataframe(pd.DataFrame(_filtered), width="stretch", hide_index=True)
@@ -8436,6 +8497,9 @@ if nav_section == "情報覆盤":
                             pass  # 量表畫不出來時，上面已經有文字版判斷可看，不影響資訊完整性
                         st.caption(f"樣本：近{_n_days}個交易日（{_mg_daily['trade_date'].iloc[0]} ～ "
                                   f"{_today_row['trade_date']}）")
+                        _mg_n = _mg_df[(_mg_df['pe'] > 0) & (_mg_df['pe'] < 200)].groupby('trade_date').size()
+                        st.caption(f"快照日期是同步日，本益比實際對應前一交易日。本益比空白或非正值不計入；每日納入檔數 {_mg_n.min()}～{_mg_n.max()}"
+                                   + ("，前後母體差很多，百分位只能粗略參考。" if _mg_n.max() > 2 * _mg_n.min() else "。"))
 
                         _mg_c1, _mg_c2, _mg_c3 = st.columns(3)
                         _mg_c1.metric("全市場中位數PE", f"{_today_row['median_pe']:.1f}倍",
@@ -9876,6 +9940,9 @@ if nav_section == "盤中作戰":
                                             + ("" if _real_eps_info['is_ttm_complete']
                                                else f"（⚠️目前只有{_real_eps_info['seasons_used']}季資料，"
                                                     f"不是完整近四季，合理價會偏低，建議補齊更多季度）"))
+                            elif not _pe_method:
+                                _eps_note = ("❓ 本益比法無法判定：" + pe_quality.pe_text(pe_quality.describe_pe_history(_pe_hist))
+                                             + "，也沒有可用的真實 EPS。")
                             else:
                                 _eps_note = "ℹ️ 本益比法用的是「現價÷本益比」反推的估算EPS（資料庫還沒有這檔的真實財報）"
                             st.caption(_eps_note)
@@ -9895,12 +9962,15 @@ if nav_section == "盤中作戰":
                         if _river is not None:
                             _river_verdict_color = {
                                 '低估': '#00c853', '偏低': '#69f0ae', '合理': '#ffab00',
-                                '偏高': '#ff8a65', '高估': '#ff5252',
+                                '偏高': '#ff8a65', '高估': '#ff5252', '無法判定': '#aaa',
                             }[_river['verdict']]
                             st.markdown("<div style='font-size:13px; font-weight:bold; color:#00d2ff; "
                                         "margin-top:8px;'>🌊 河流圖（PE歷史百分位，R98續23新增）</div>",
                                         unsafe_allow_html=True)
-                            st.markdown(f"目前PE {_river['today_pe']:.1f}倍　"
+                            if _river['today_pe'] is None:
+                                st.caption("❓ " + pe_quality.pe_text(_river.get('pe_quality')) + "。下圖只是歷史，不代表目前。")
+                            _river_now = "目前PE 無法判定　" if _river['today_pe'] is None else f"目前PE {_river['today_pe']:.1f}倍　"
+                            st.markdown(_river_now +
                                       f"<span style='color:{_river_verdict_color}; font-weight:bold;'>"
                                       f"{esc(_river['verdict'])}</span>"
                                       f"（相對自己近{_river['n_days']}個交易日的PE分布）",
@@ -10255,6 +10325,7 @@ if nav_section == "盤中作戰":
         """
         stocks_dict = st.session_state.get(section_key, {})
         if not stocks_dict:
+            st.caption(f"{title}：" + ("讀取失敗，不代表清單是空的。" if st.session_state.get('cloud_hydrate_status') == 'error' else "目前沒有任何標的。"))
             return []
 
         codes = list(stocks_dict.keys())
@@ -10963,7 +11034,8 @@ if nav_section == "盤中作戰":
         _qo_bt.mark("caption_button")
         # 【R53/R95續27】下拉選單只是選股票，按下「📄查看完整戰卡」才真的對
         # 這一檔單獨做完整計算(fast_mode=False)，不會連帶重算watchlist其他檔。
-        _qo_pick_opts = ["—"] + [f"{r['代號']} {r['名稱']}" for r in rows]
+        # 【R76】選項固定照代號排：同分的列順序每輪不同，選項一變動 Streamlit 就把剛選的股票清回「—」
+        _qo_pick_opts = ["—"] + sorted(f"{r['代號']} {r['名稱']}" for r in rows)
         _qo_pick = st.selectbox("👆 選擇要查看單檔完整戰卡的股票（選好後按下面按鈕才會載入）",
                                 _qo_pick_opts, key="qo_card_pick")
         if _qo_pick != "—":

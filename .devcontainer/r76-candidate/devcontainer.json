@@ -1,0 +1,8 @@
+{
+  "name": "戰情室 R76 候選版（合成資料）",
+  "image": "mcr.microsoft.com/devcontainers/python:1-3.11-bookworm",
+  "postCreateCommand": "pip3 install --user -r requirements.txt",
+  "postAttachCommand": { "candidate": "python start_candidate.py --codespaces" },
+  "forwardPorts": [8501],
+  "portsAttributes": { "8501": { "label": "R76 候選版", "onAutoForward": "openPreview" } }
+}

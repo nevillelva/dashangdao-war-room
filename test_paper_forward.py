@@ -8,6 +8,7 @@ import sys
 import paper_accounts as A
 import paper_daily as P
 import paper_forward as F
+import paper_ledger as L
 import test_paper_daily as T
 
 D = ["2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24"]
@@ -22,8 +23,9 @@ def inp(day, price=100.0, signals=None):
 def step(db, day, **k):
     """模擬一次每日執行：組前瞻段 → 寫私有表。"""
     k.setdefault("today", day)
+    base = L.base(db, day)
     sec = F.section(db, day, k.pop("data", inp(day)), **k)
-    P.save(db, {"日期": day, "前瞻": sec})
+    P.save(db, {"日期": day, "前瞻": sec}, base=base)
     return sec
 
 
@@ -140,7 +142,7 @@ def test_restore_from_archive_verifies_and_round_trips():
     path = F.archive(st, report)["path"]
     assert F.restore(st, path) == report
     raises(lambda: F.restore(st, path + "x"), RuntimeError)                      # 不存在
-    st.objects[path] = gzip.compress(b'{"\u65e5\u671f": "2000-01-01"}')        # 內容被換掉
+    st.objects[path] = gzip.compress(b'{"\\u65e5\\u671f": "2000-01-01"}')        # 內容被換掉
     raises(lambda: F.restore(st, path), RuntimeError)
 
 

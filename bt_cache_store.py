@@ -96,6 +96,27 @@ class SupabaseStorage:
         return r.content
 
 
+    def list(self, prefix: str):
+        """列出 prefix 之下（含子資料夾）所有物件，回傳 [(完整路徑, 建立時間)]。"""
+        out, off = [], 0
+        while True:
+            r = self.session.post(f"{self.base}/object/list/{self.bucket}", headers=self._headers({"Content-Type": "application/json"}),
+                                  data=json.dumps({"prefix": prefix, "limit": 1000, "offset": off, "sortBy": {"column": "name", "order": "asc"}}),
+                                  timeout=self.timeout)
+            if r.status_code != 200:
+                raise StoreError(f"列出 {prefix} 失敗 HTTP {r.status_code}")
+            rows = r.json()
+            for x in rows:
+                path = f"{prefix}/{x['name']}"
+                if x.get("id") is None:                 # 資料夾
+                    out += self.list(path)
+                else:
+                    out.append((path, x.get("created_at")))
+            off += len(rows)
+            if len(rows) < 1000:
+                return out
+
+
 def _missing_object(r) -> bool:
     """Supabase Storage 預設以 HTTP 400 回「物件不存在」（本文 statusCode 404／error not_found）。"""
     try:

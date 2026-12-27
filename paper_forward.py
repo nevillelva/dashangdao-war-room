@@ -12,6 +12,7 @@
 import gzip
 import hashlib
 import json
+import re
 from datetime import date, timedelta
 
 import paper_accounts as A
@@ -24,6 +25,7 @@ EVAL_MIN = {"near120": 100}
 MAX_LAG_DAYS = 4                                  # 容許週末加兩天假日後補跑
 TABLE, PREFIX = "ui_selftest_reports", "paper_daily:"
 ADVANCED = "已推進"
+MIN_COVERAGE = .7                                 # 與 paper_accounts.advance 的 min_coverage 相同
 
 
 def lock_digest():
@@ -50,8 +52,14 @@ def _load(sb, day):
 
     def first(rows):
         return next((r["report"]["前瞻"] for r in rows if (r.get("report") or {}).get("前瞻", {}).get("帳")), None)
-    prior = first(_rows(sb, lambda q: q.lt("summary", key).order("summary", desc=True).limit(20)))
-    same = first(_rows(sb, lambda q: q.eq("summary", key)))
+    prior, off, size = None, 0, 5
+    while prior is None:                 # 連續多日「拒絕推進」的列沒有帳本：一直往前找到為止，不可當成從沒啟用過
+        rows = _rows(sb, lambda q: q.lt("summary", key).order("summary", desc=True).range(off, off + size - 1))
+        prior, off = first(rows), off + len(rows)
+        if len(rows) < size:
+            break
+    same = next((f for f in ((r.get("report") or {}).get("前瞻") or {} for r in _rows(sb, lambda q: q.eq("summary", key)))
+                 if f.get("帳") or f.get("狀態") == ADVANCED), None)      # 已瘦身的舊列沒有「帳」，但仍算已推進
     later = any((r.get("report") or {}).get("前瞻", {}).get("狀態") == ADVANCED
                 for r in _rows(sb, lambda q: q.gt("summary", key).order("summary").limit(60)))
     return prior, same, later
@@ -70,6 +78,26 @@ def _compact(book):
     return {**book, "days": [{k: d[k] for k in keep if k in d} for d in book["days"]]}
 
 
+def _first_advanced(sec):
+    if sec.get("首個成功推進日"):
+        return sec["首個成功推進日"]
+    return next((x["date"] for x in ((sec.get("帳") or {}).get("base") or {}).get("days", []) if x.get("status") == ADVANCED), None)
+
+
+def data_warnings(books, day):
+    """持倉凍結與連續缺價：[{帳別, 代號, 狀態, 最後有價日}]。缺價期間不判出場、不估值，必須讓人看見。"""
+    out = []
+    for b in books.values():
+        if b["state"]["last"] != day:
+            continue
+        for h in b["state"]["holds"]:
+            last = (h.get("last") or [None])[0]
+            why = f"凍結：{h['frozen']}" if h.get("frozen") else None if last == day else "缺當日行情，未判出場、未估值"
+            if why:
+                out.append({"帳別": b["config"]["name"], "代號": h["symbol"], "狀態": why, "最後有價日": last})
+    return out
+
+
 def section(sb, day, day_input=None, activation=None, today=None, closed=()):
     """組出 day 的前瞻段（只讀 sb）。today 為實際執行日。"""
     date.fromisoformat(day)
@@ -77,7 +105,10 @@ def section(sb, day, day_input=None, activation=None, today=None, closed=()):
     prior, same, later = _load(sb, day)
     start = next((x["起算日"] for x in (prior, same) if x), None)
     if activation and start and activation != start:
-        raise A.ReplayNeeded(f"啟用日已鎖定為 {start}，不得改成 {activation}")
+        if later or any(x and _first_advanced(x) for x in (prior, same)):
+            raise A.ReplayNeeded(f"啟用日已鎖定為 {start}，不得改成 {activation}")
+        prior, start = None, None                                      # 先前登記的啟用日從未成功推進：以實際成功日重新起算
+        same = None
     start = start or activation
     head = {"版本": VERSION, "口徑鎖": LOCK, "訊號來源": SIGNAL_SOURCE, "起算日": start}
     if start is None:
@@ -98,6 +129,8 @@ def section(sb, day, day_input=None, activation=None, today=None, closed=()):
             raise A.ReplayNeeded(f"{day} 之後的日子已推進，不得改寫本日輸入")
         if dig == same.get("輸入摘要"):
             return same
+        if not day_input.get("bars") or len(day_input["bars"]) < MIN_COVERAGE * len(day_input.get("expected") or []):
+            raise A.ReplayNeeded(f"{day} 已推進，新的輸入資料未到齊，不得蓋掉既有結果")
     elif later:
         raise A.ReplayNeeded(f"{day} 之後的日子已推進，不得回頭補入")
     if not 0 <= lag <= MAX_LAG_DAYS:
@@ -119,15 +152,21 @@ def section(sb, day, day_input=None, activation=None, today=None, closed=()):
     books = A.advance_all(books, day_input)
     today_rec = {k: b["days"][-1] for k, b in books.items()}
     books = {k: _compact(b) for k, b in books.items()}
-    return {**head, "狀態": today_rec["base"]["status"], "輸入摘要": dig, "輸入": day_input, "當日": today_rec, "帳": books,
+    head["首個成功推進日"] = next((x["date"] for x in books["base"]["days"] if x["status"] == ADVANCED), None)
+    return {**head, "狀態": today_rec["base"]["status"], "資料警示": data_warnings(books, day), "輸入摘要": dig, "輸入": day_input, "當日": today_rec, "帳": books,
             "彙總": {k: evaluate(k, b) for k, b in books.items()}}
+
+
+def archive_path(report):
+    raw = json.dumps(report, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+    return f"paper_daily/{report['日期']}/{hashlib.sha256(raw).hexdigest()}.json.gz"
 
 
 def archive(store, report):
     """把一份每日報告壓縮寫入私有 Storage 並回讀校驗（45 天清理之外的長期保存）。"""
     raw = json.dumps(report, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
     data = gzip.compress(raw, mtime=0)
-    path = f"paper_daily/{report['日期']}/{hashlib.sha256(raw).hexdigest()}.json.gz"    # 內容定址：重跑不覆蓋舊版
+    path = archive_path(report)                                  # 內容定址：重跑不覆蓋舊版
     store.ensure_bucket()
     store.put(path, data)
     back = store.get(path)
@@ -136,12 +175,61 @@ def archive(store, report):
     return {"path": path, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
+def _validate_restored_report(report, day):
+    """Validate report identity and the current account format before returning it."""
+    if not isinstance(report, dict) or report.get("日期") != day:
+        raise RuntimeError("封存報告日期與路徑不符")
+    date.fromisoformat(day)
+    if report.get("預覽") or report.get("版本", 3) != 3:
+        raise RuntimeError("封存報告為預覽或不支援的版本")
+    sec = report.get("前瞻")
+    if sec is None:
+        return
+    if not isinstance(sec, dict):
+        raise RuntimeError("封存前瞻格式無效")
+    if "帳" not in sec:
+        return  # 未啟用／拒絕推進的每日報告可以沒有帳本。
+    if (sec.get("版本"), sec.get("口徑鎖"), sec.get("訊號來源")) != (VERSION, LOCK, SIGNAL_SOURCE):
+        raise RuntimeError("封存帳本版本或口徑不同")
+    start = sec.get("起算日")
+    if not isinstance(start, str):
+        raise RuntimeError("封存帳本缺啟用日")
+    date.fromisoformat(start)
+    books = sec["帳"]
+    if start > day or not isinstance(books, dict) or set(books) != set(A.CONFIGS):
+        raise RuntimeError("封存帳別或啟用日無效")
+    for key, book in books.items():
+        if not isinstance(book, dict):
+            raise RuntimeError("封存帳本格式無效")
+        if (book.get("schema") != A.SCHEMA or book.get("key") != key
+                or book.get("start") != start or book.get("config") != A.CONFIGS[key]
+                or book.get("config_digest") != A._digest(A.CONFIGS[key])
+                or not isinstance(book.get("days"), list)
+                or not isinstance(book.get("state"), dict)):
+            raise RuntimeError("封存帳本結構或參數不符")
+        last = book["state"].get("last")
+        if last is not None:
+            date.fromisoformat(last)
+            if not start <= last <= day:
+                raise RuntimeError("封存帳本日期超出報告範圍")
+
+
 def restore(store, path):
-    """從私有 Storage 取回一份封存報告；檔名內的內容雜湊不符就拒絕。寫回資料庫由呼叫端用 paper_daily.save。"""
+    """Read and validate an archive; callers must separately protect newer DB state."""
+    match = re.fullmatch(r"paper_daily/(\d{4}-\d{2}-\d{2})/([0-9a-f]{64})\.json\.gz", path)
+    if not match:
+        raise RuntimeError("封存路徑無效")
+    day, digest = match.groups()
+    date.fromisoformat(day)
     data = store.get(path)
     if data is None:
         raise RuntimeError("封存物件不存在")
     raw = gzip.decompress(data)
-    if not path.endswith(hashlib.sha256(raw).hexdigest() + ".json.gz"):
+    if hashlib.sha256(raw).hexdigest() != digest:
         raise RuntimeError("封存雜湊不符")
-    return json.loads(raw)
+    def reject_constant(value):
+        raise ValueError("封存 JSON 含非有限數值")
+    report = json.loads(raw, parse_constant=reject_constant)
+    json.dumps(report, allow_nan=False)  # 也拒絕指數溢位解析出的 infinity。
+    _validate_restored_report(report, day)
+    return report

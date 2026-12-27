@@ -1830,23 +1830,83 @@ def _expected_inst_days(now=None, n=10, trading=None):
     return out
 
 
+PUBLISHED_MIN_TSE = 900       # 某日上市法人至少要有這麼多檔才算「整個市場已公布」（正常日 ≥1,050；部分回補不算）
+PUBLISHED_MIN_OTC = 500       # 上櫃同理（正常日 ≥740）
+_TSE_CACHE = {}
+_INST_PUBLISHED_LOCK = threading.Lock()
+
+
+def _tse_symbols(sb):
+    """上市代號（最近一個快照日）。有些階段沒有設定 OTC_SCAN_CODES，不能只靠它分市場。讀不到回空集合。"""
+    if "v" not in _TSE_CACHE:
+        try:
+            d = (sb.table("twse_market_snapshot").select("trade_date").eq("symbol", "2330")
+                 .order("trade_date", desc=True).limit(1).execute().data) or []
+            syms, off = set(), 0
+            while d:
+                page = (sb.table("twse_market_snapshot").select("symbol").eq("trade_date", d[0]["trade_date"])
+                        .order("symbol").range(off, off + 999).execute().data) or []
+                syms |= {str(r["symbol"]) for r in page}
+                if len(page) < 1000:
+                    break
+                off += 1000
+            _TSE_CACHE["v"] = syms
+        except Exception as e:
+            print(f"[inst_published] 上市名單查詢失敗：{type(e).__name__}")
+            return set()
+    return _TSE_CACHE["v"]
+
+
 def _inst_published_days(sb, symbol, days):
-    """用各市場的指標股判斷那幾天法人資料「整個市場有沒有進來」。查不到回 None（不據此阻擋視窗缺口）。"""
+    """那幾天該股所屬市場的法人資料「整個市場有沒有進來」。以當日檔數判斷，不看單一指標股：
+    【R76】只補一部分股票的日子（指標股剛好在內）不算已公布，否則沒補到的股票會帶著缺口照算 5 日合計。
+    查詢失敗回空集合：該股只要近 5 日自己有缺就阻擋。沒有資料庫連線才回 None。"""
     if sb is None or not days:
         return None
-    ref = "8069" if symbol in OTC_SCAN_CODES else "2330"
-    key = (ref, tuple(days))
-    if key not in _INST_PUBLISHED_CACHE:
-        try:
-            rows = (sb.table("inst_holding").select("date").eq("symbol", ref)
-                    .gte("date", days[-1]).execute().data) or []
-        except Exception as e:
-            print(f"[inst_published] 查詢失敗：{type(e).__name__}")
-            return None
-        if not rows:
-            return None
-        _INST_PUBLISHED_CACHE[key] = {str(r.get("date"))[:10] for r in rows}
-    return _INST_PUBLISHED_CACHE[key]
+    with _INST_PUBLISHED_LOCK:
+        tse = _tse_symbols(sb)
+        otc = symbol not in tse if tse else symbol in OTC_SCAN_CODES
+        key = (otc, tuple(days))
+        if key not in _INST_PUBLISHED_CACHE:
+            got = set()
+            try:
+                for d in days:
+                    plain = {x for x in _symbols_on_date(sb, d) if len(x) == 4 and x.isdigit() and not x.startswith("00")}
+                    in_tse = plain & tse if tse else plain - set(OTC_SCAN_CODES)
+                    if len(plain - in_tse if otc else in_tse) >= (PUBLISHED_MIN_OTC if otc else PUBLISHED_MIN_TSE):
+                        got.add(d)
+            except Exception as e:
+                print(f"[inst_published] 查詢失敗：{type(e).__name__}")
+                return set()
+            _INST_PUBLISHED_CACHE[key] = got
+        return _INST_PUBLISHED_CACHE[key]
+
+
+def _expected_price_day(now=None):
+    """此刻現價應該屬於哪一天（iso）：交易日 09:00 後是今天，否則是前一個交易日。"""
+    now = now or datetime.now(TAIPEI_TZ)
+    if is_trading_day(now) and now.hour >= 9:
+        return now.strftime("%Y-%m-%d")
+    p = _prev_trading_day(now)
+    return p.strftime("%Y-%m-%d") if p else ""
+
+
+def _price_freshness(hist, is_live, now=None):
+    """【R76】price_date＝現價屬於哪天；price_stale＝現價不是最新（拿舊收盤當現價）；
+    hist_gap＝日K缺了最近一個已收盤交易日（均線、量比會用錯天）。停牌或整天無成交也會落在這裡：沒有當日價就不該下決定。"""
+    now = now or datetime.now(TAIPEI_TZ)
+    last = str(hist.index[-1])[:10]
+    price_date = now.strftime("%Y-%m-%d") if is_live else last
+    prev = _prev_trading_day(now)
+    return {"price_date": price_date, "price_stale": price_date < _expected_price_day(now),
+            "hist_gap": bool(prev) and last < prev.strftime("%Y-%m-%d")}
+
+
+def _signal_block_reason(sig):
+    """資料不足以產生或執行新訊號的原因：'inst'／'price'／None。出場不用這個（停損不看法人，只看 price_stale）。"""
+    if sig.get("inst_missing"):
+        return "inst"
+    return "price" if sig.get("price_stale") or sig.get("hist_gap") else None
 
 
 def _derive_institutional_features(inst_df, expected_days=None, published_days=None):
@@ -2384,6 +2444,7 @@ def compute_full_signal_for(symbol, fm_token="", sb=None):
             # 查11(殖利率)現在能在排程端正確判斷了。
             "t_buy": inst_feat["t_single"], "f_buy": inst_feat["f_single"],
             "inst_missing": inst_feat["inst_missing"], "inst_date": inst_feat["inst_date"],
+            **_price_freshness(hist, _price_source != 'historical_close'),
             "rev_yoy": rev_feat["rev_yoy"], "landmine": landmine,
             # 【2026-10-17】查指令名實相符所需特徵（與回測同一個函式）
             "rev_mom": rev_feat["rev_mom"], "rev_cycle_up": _wc.rev_cycle_up(_rev_yoys),
@@ -2590,7 +2651,7 @@ def _prev_trading_day(d):
 def _symbols_on_date(sb, d):
     syms, start, page = set(), 0, 1000
     while True:
-        batch = (sb.table("inst_holding").select("symbol").eq("date", d).range(start, start + page - 1).execute().data) or []
+        batch = (sb.table("inst_holding").select("symbol").eq("date", d).order("symbol").range(start, start + page - 1).execute().data) or []
         syms.update(row["symbol"] for row in batch)
         if len(batch) < page:
             break
@@ -2915,6 +2976,13 @@ def stage_route2_confirm_scan(sb):
                           note="market_signal_snapshot沒有任何資料，本次跳過")
             return
         night_date = _night_dates[0]["trade_date"]
+        # 【R76】昨晚因資料不足沒寫快照時，最新一筆會是更早的日期；不可當成昨晚的訊號去確認。
+        _want = _prev_trading_day(datetime.now(TAIPEI_TZ))
+        if _want and str(night_date)[:10] < _want.strftime("%Y-%m-%d"):
+            print(f"[路線2] 最新波段評分只到 {night_date}，前一交易日（{_want:%Y-%m-%d}）沒有快照，本次跳過。")
+            _log_stage_run(sb, "route2_confirm_scan", run_date, gate_status="data_incomplete",
+                          note=f"最新波段評分只到{night_date}，缺前一交易日{_want:%Y-%m-%d}，本次跳過")
+            return
         _rows = (sb.table("market_signal_snapshot").select("symbol,score")
                 .eq("trade_date", night_date).execute().data) or []
     except Exception as e:
@@ -8713,6 +8781,7 @@ def stage_signal(sb):
     held_short = {h["symbol"] for h in held if h.get("side") == "short"}
 
     longs, shorts = [], []
+    _price_blocked = []      # 【R76】行情過期、未採用的股票
     _cards_for_sector = {}   # 【2026-10-07】做空弱勢族群判斷用（代號→評分卡）
     _all_scores_for_route2 = []   # 【R97續11新增】路線2用，全市場每一檔的分數都留一份
     _v2_cands = []                # 【2026-10-07 治本】舊評分修復版候選（bt_nightly 的第四條規則）
@@ -8754,6 +8823,10 @@ def stage_signal(sb):
         # 數字可以直接調，不用改其他任何地方。
         if not sig:
             continue
+        # 【R76】行情不是最新：分數用的是舊價，連因子快照與族群強弱都不採用。
+        if sig.get("price_stale") or sig.get("hist_gap"):
+            _price_blocked.append(sig)
+            continue
         _cards_for_sector[sym] = sig
         # 【R97續20新增】每一檔的因子明細都留一份，供多因子權重可視化
         # (深版)+回測工作台使用——這是compute_full_signal_for既有運算的
@@ -8784,6 +8857,11 @@ def stage_signal(sb):
                      f"（這些檔案最新法人資料日 {_inst_latest}）。補齊 inst_holding 前，籌碼相關選股不會產生。")
         print(f"[stage_signal] {_inst_msg}")
         notify_telegram(_inst_msg)
+    if _price_blocked:
+        _price_msg = (f"⚠️ {run_date} 行情不是最新：{len(_price_blocked)}/{len(pool)} 檔未列入今日訊號"
+                      f"（應有 {_expected_price_day()} 收盤；停牌、無成交或來源未更新）。")
+        print(f"[stage_signal] {_price_msg}")
+        notify_telegram(_price_msg)
     longs.sort(key=lambda x: x["score"], reverse=True)
     shorts.sort(key=lambda x: x["score"])
     # 【2026-10-07】舊評分做空加「弱勢族群」過濾（盤勢與硬性停損在 stage_tail_entry）：
@@ -10867,6 +10945,10 @@ def stage_overnight_scan(sb):
                 return None
             with _stats_lock:
                 _stats["card_ok"] += 1
+                _stale = bool(card.get("price_stale") or card.get("hist_gap"))
+                _stats["price_stale"] = _stats.get("price_stale", 0) + _stale
+            if _stale:                        # 【R76】舊價不拿來比對查X條件
+                return None
             _snap = snap_by_symbol.get(symbol, {})
             # 補上twse_market_snapshot才有的欄位，覆蓋掉預設值
             card["margin_diff"] = float(_snap.get("margin_diff") or 0.0)
@@ -11031,7 +11113,7 @@ def stage_overnight_scan(sb):
             "note": f"掃描{len(target_pool)}檔，{len(matched_results)}檔命中查X條件"
                    f"(寫入成功{_insert_ok}/失敗{_insert_fail})，隔天08:50前網頁端可見"
                    f"｜card計算成功{_stats['card_ok']}檔/回傳None {_stats['card_none']}檔"
-                   f"/例外{_stats['card_exception']}檔",
+                   f"/例外{_stats['card_exception']}檔/行情過期未比對{_stats.get('price_stale', 0)}檔",
         }).execute()
         print(f"[{run_date}] 隔夜自動掃描：完成，{len(matched_results)}檔命中"
               f"(寫入成功{_insert_ok}/失敗{_insert_fail})。")
@@ -11104,6 +11186,9 @@ def stage_time_stop_check(sb):
             sig = compute_full_signal_for(h["symbol"], sb=sb)
             if not sig:
                 continue
+            if sig.get("price_stale"):        # 【R76】不是當日價，不得據以平倉
+                print(f"[缺價凍結] 價格停在 {sig.get('price_date')}，本次不判斷出場")
+                continue
             cur = sig["price"]
             entry = float(h.get("entry_price", 0) or 0)
             if entry <= 0:
@@ -11163,6 +11248,9 @@ def stage_morning_exit(sb):
         for h in holds:
             sig = compute_full_signal_for(h["symbol"], sb=sb)
             if not sig:
+                continue
+            if sig.get("price_stale"):        # 【R76】不是當日價，不得據以平倉
+                print(f"[缺價凍結] 價格停在 {sig.get('price_date')}，本次不判斷出場")
                 continue
             cur = sig["price"]
             entry = float(h.get("entry_price", 0) or 0)
@@ -12212,6 +12300,7 @@ def stage_tail_entry(sb):
     skipped_by_mode = 0
     short_regime_blocked = 0
     expired_pending = 0
+    data_blocked = price_blocked = price_frozen = 0   # 【R76】缺法人取消／缺當日價未進場／缺當日價凍結出場
     try:
         _bcfg_tail = _bt_cfg(sb)
     except Exception:
@@ -12292,6 +12381,17 @@ def stage_tail_entry(sb):
             if not sig:
                 # 抓不到即時價就不進場，保留pending狀態，下次執行時再試
                 continue
+            _blk = _signal_block_reason(sig)
+            if _blk == "inst" and p.get("trade_type") != "intraday":
+                # 【R76】這張單的分數缺了法人因子（可能是資料齊全前就掛出的）：取消，不進場
+                sb.table("system_portfolio").update({
+                    "status": "cancelled", "exit_reason": "data_incomplete_inst",
+                }).eq("id", p["id"]).execute()
+                data_blocked += 1
+                continue
+            if sig.get("price_stale"):        # 沒有當日價：保留掛單（隔天由有效期取消），不以舊收盤價成交
+                price_blocked += 1
+                continue
             real_entry_price = sig["price"]
             # entry_date 一併改成「實際進場日」：原本留著選股日(常是午夜後重跑的隔天甚至週六)，
             # 持有天數與時間停損都因此失真。
@@ -12331,6 +12431,9 @@ def stage_tail_entry(sb):
             sig = compute_full_signal_for(h["symbol"], sb=sb)
             if not sig:
                 continue
+            if sig.get("price_stale"):        # 【R76】缺當日價：凍結，不用舊價平倉
+                price_frozen += 1
+                continue
             cur = sig["price"]
             side = h.get("side", "long")
             entry = float(h.get("entry_price", 0) or 0)
@@ -12363,6 +12466,12 @@ def stage_tail_entry(sb):
         dup_note += f"；盤勢不利取消做空掛單{short_regime_blocked}筆"
     if expired_pending:
         dup_note += f"；取消過期掛單{expired_pending}筆"
+    _data_note = ""
+    if data_blocked or price_blocked:
+        _data_note += f"；資料不足未進場{data_blocked + price_blocked}筆（缺法人取消{data_blocked}、缺當日價保留{price_blocked}）"
+    if price_frozen:
+        _data_note += f"；缺價凍結{price_frozen}檔持倉（無當日價，不判斷出場）"
+    dup_note += _data_note
     dup_hold_note = f"；清除重複持倉{dup_holding_skip}檔" if dup_holding_skip else ""
     mode_note = f"；閘門模式={gate_mode}" + ("(⚠️日期過期改保守)" if gate_stale else "")
     sb.table("system_run_log").insert({
@@ -12376,6 +12485,8 @@ def stage_tail_entry(sb):
         msg += f"（依閘門模式跳過 {skipped_by_mode} 檔）"
     if duplicated:
         msg += f"（另略過重複 {duplicated} 檔）"
+    if _data_note:
+        msg += "\n⚠️ " + _data_note.lstrip("；")
     if dup_holding_skip:
         msg += f"\n⚠️ 偵測並清除 {dup_holding_skip} 檔重複持倉（可能是排程曾誤觸發，建議檢查GitHub Actions執行紀錄）"
     if exits:
@@ -14825,6 +14936,7 @@ def stage_build_intraday_pool(sb):
     pool_rows = []
     long_codes, short_codes, stage2_reject_codes = [], [], []
     _consecutive_no_data = 0
+    _data_blocked_n = 0
     _stage2_early_stop = False
     for code in stage0b_codes:
         try:
@@ -14860,7 +14972,9 @@ def stage_build_intraday_pool(sb):
             _stage2_early_stop = True
             break
         _info = turnover_info.get(code, {})
-        if sig["score"] >= 6:
+        if _signal_block_reason(sig):         # 【R76】缺法人或行情過期：分數不完整，不列候選也不補位
+            _data_blocked_n += 1
+        elif sig["score"] >= 6:
             long_codes.append(code)
             _dt_note = _get_day_trader_tag(code)
             pool_rows.append({
@@ -14882,7 +14996,7 @@ def stage_build_intraday_pool(sb):
             stage2_reject_codes.append(code)
         time.sleep(FINMIND_CALL_PACING_SEC)   # 【R97新增】拉開請求間隔，避免撞burst limit
     print(f"[候選池] Stage2：系統A評分完成，多方候選{len(long_codes)}檔／"
-          f"空方候選{len(short_codes)}檔／未達門檻{len(stage2_reject_codes)}檔"
+          f"空方候選{len(short_codes)}檔／未達門檻{len(stage2_reject_codes)}檔／資料不足{_data_blocked_n}檔"
           + ("（因額度用盡提早停止）" if _stage2_early_stop else ""))
     _t_stage2_done = time.time()
     print(f"[候選池-計時] Stage2耗時{_t_stage2_done - _t_stage0b_done:.1f}秒"
