@@ -1,0 +1,76 @@
+name: R78 G04 real isolated ledger stack
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'paper_*.py'
+      - 'supabase_migration_r76_paper_ledger_guard.sql'
+      - 'bt_cache_store.py'
+      - 'scripts/r76_isolated/**'
+      - 'scripts/r78_isolated/**'
+      - '.github/workflows/r78_paper_stack.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  g04:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      R78_ISOLATED: '1'
+      R76_STACK: '1'
+      R76_REQUIRE_PG: '1'
+      R76_URL: http://127.0.0.1:54321
+      R76_PSQL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 2.75.0
+      - name: Install isolated test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          python -m pip install supabase==2.34.1 requests==2.34.2
+          mkdir -p r78_stack_receipts
+          python -m pip freeze > r78_stack_receipts/pip-freeze.txt
+          supabase --version > r78_stack_receipts/cli-version.txt
+      - name: Start disposable Supabase project (no repository or production config)
+        run: |
+          mkdir -p "$RUNNER_TEMP/r78-stack"
+          cd "$RUNNER_TEMP/r78-stack"
+          supabase init
+          supabase start -x studio,imgproxy,edge-runtime,logflare,vector,supavisor,realtime
+      - name: G04 real PostgreSQL PostgREST Storage regression
+        shell: bash
+        run: |
+          set -o pipefail
+          python scripts/r78_isolated/paper_updates_stack.py r78_stack_receipts/g04.json 2>&1 | tee r78_stack_receipts/g04.log
+      - name: Existing real ledger lock CAS restore and role permission suite
+        shell: bash
+        run: |
+          set -o pipefail
+          python test_r76_paper_ledger.py 2>&1 | tee r78_stack_receipts/ledger-stack.log
+      - name: Record real container image versions
+        if: always()
+        run: docker ps -a --format '{{.Image}} {{.Status}}' > r78_stack_receipts/containers.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r78-g04-real-stack-${{ github.sha }}
+          path: r78_stack_receipts
+          if-no-files-found: error
+      - name: Stop isolated stack
+        if: always()
+        run: |
+          if [ -d "$RUNNER_TEMP/r78-stack/supabase" ]; then
+            cd "$RUNNER_TEMP/r78-stack"
+            supabase stop --no-backup
+          fi
