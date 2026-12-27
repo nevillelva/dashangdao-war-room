@@ -67,8 +67,19 @@ def main(out):
                         idle(page)
                         check(where, "版本與合成資料標示", build[:12] in page.locator("[data-testid=candidate-banner]").inner_text())
                         for nav in NAVS:
-                            page.locator("[data-testid=stRadio] label", has_text=nav).first.click()
+                            label = page.locator("[data-testid=stRadio] label", has_text=nav).first
+                            off = lambda: (label.bounding_box() or {"x": -1})["x"] < 0      # noqa: B023,E731  手機寬度：選單收在畫面外的側欄
+                            if off():
+                                page.locator("[data-testid=stExpandSidebarButton]").first.click()
+                                page.wait_for_function("() => document.querySelector('[data-testid=stSidebar]').getBoundingClientRect().x >= 0", timeout=30000)
+                                page.wait_for_timeout(500)
+                                check(where, f"{nav} 側欄可展開", not off())
+                            label.click()
                             idle(page)
+                            if size == "mobile" and not off():
+                                page.locator("[data-testid=stSidebarHeader]").hover()
+                                page.locator("[data-testid=stSidebarCollapseButton] button").first.click()
+                                page.wait_for_timeout(800)
                             body = page.locator("body").inner_text()
                             check(where, f"{nav} 無例外", not page.locator("[data-testid=stException]").count(), body[:200])
                             if role == "viewer":
