@@ -1,0 +1,32 @@
+# 放到 .github/workflows/shioaji_5m_probe.yml，推到分支 probe/shioaji-5m 即執行一次（不需合併到 main）。
+name: 永豐5分K回補探針
+on:
+  push:
+    branches: ['probe/shioaji-5m']
+permissions:
+  contents: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install "shioaji~=1.7.11"
+      - name: 探針（只查行情；公開日誌只印結論）
+        env:
+          SHIOAJI_API_KEY: ${{ secrets.SHIOAJI_API_KEY }}
+          SHIOAJI_SECRET_KEY: ${{ secrets.SHIOAJI_SECRET_KEY }}
+        working-directory: backfill/shioaji_5m_2019_2023
+        run: |
+          python -u run.py probe --delisted 2823:TSE > "$RUNNER_TEMP/probe.log" 2>&1 || true
+          grep -E '^(verdict=|缺少|平日)' "$RUNNER_TEMP/probe.log" || echo "探針未完成"
+          test -f probe_report.json
+      - name: 回寫報告到本分支（不含價格、金鑰與帳號流量資訊）
+        working-directory: backfill/shioaji_5m_2019_2023
+        run: |
+          python -c "import json;p='probe_report.json';r=json.load(open(p,encoding='utf-8'));r.pop('usage',None);open(p,'w',encoding='utf-8').write(json.dumps(r,ensure_ascii=False,indent=1))"
+          git config user.name "probe-bot"; git config user.email "actions@users.noreply.github.com"
+          git add -f probe_report.json && git commit -m "探針結果" && git push
