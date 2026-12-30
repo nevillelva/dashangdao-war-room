@@ -1,0 +1,32 @@
+# 放到 .github/workflows/shioaji_5m_backfill.yml；排程只有在預設分支（main）才會執行。
+name: 永豐5分K回補上傳雲端硬碟
+on:
+  schedule:
+    - cron: '17 9 * * *'   # 台北 17:17（收盤後；GitHub 排程可能延遲數小時，盤中會自動略過）
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: shioaji-5m-backfill
+  cancel-in-progress: false
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install "shioaji~=1.7.11"
+      - name: 抓取、稽核、上傳（公開日誌只印數量）
+        env:
+          SHIOAJI_API_KEY: ${{ secrets.SHIOAJI_API_KEY }}
+          SHIOAJI_SECRET_KEY: ${{ secrets.SHIOAJI_SECRET_KEY }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+        working-directory: backfill/shioaji_5m_2019_2023
+        run: |
+          set -o pipefail
+          python -u gha_run.py 2>&1 | grep --line-buffered '^\[回補\]'
