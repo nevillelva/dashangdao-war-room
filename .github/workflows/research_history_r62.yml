@@ -13,7 +13,7 @@ jobs:
   history:
     if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'r61-review-fixes')
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 345
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,4 +27,4 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
-        run: python backfill_research_history_r62.py
+        run: python fetch_rev_r90.py
