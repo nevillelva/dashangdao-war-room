@@ -113,14 +113,29 @@ def run(store, http, sleep, now, batch=50, interval=8.0, max_seconds=19800):
 
 
 class SupabaseStore:
-    def __init__(self, url, key):
+    """每次請求都開新連線：抓資料時兩次寫入相隔數分鐘，閒置連線會被雲端網路靜默切斷。"""
+
+    def __init__(self, url, key, send=None, sleep=time.sleep):
         import requests
         self.url = url.rstrip("/") + "/rest/v1/bt_dataset"
-        self.s = requests.Session()
-        self.s.headers.update({"apikey": key, "Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        self.headers = {"apikey": key, "Authorization": "Bearer " + key,
+                        "Content-Type": "application/json", "Connection": "close"}
+        self._send, self._sleep = send or requests.request, sleep
+        self._errors = (requests.exceptions.Timeout, requests.exceptions.ConnectionError)
+
+    def _call(self, method, **kw):
+        for attempt in range(5):
+            try:
+                r = self._send(method, self.url, headers=self.headers, timeout=60, **kw)
+            except self._errors:
+                r = None
+            if r is not None and r.status_code < 500:
+                return r
+            self._sleep(10 * (attempt + 1))
+        raise RuntimeError("private store unreachable")
 
     def _get(self, params):
-        r = self.s.get(self.url, params=params, timeout=60)
+        r = self._call("GET", params=params)
         r.raise_for_status()
         return r.json()
 
@@ -131,9 +146,14 @@ class SupabaseStore:
         return [x["meta"] for x in self._get({"set_name": "eq." + OUT_SET, "select": "part,meta", "order": "part"})]
 
     def write(self, part, meta, payload):
-        r = self.s.post(self.url, json={"set_name": OUT_SET, "part": part, "meta": meta, "payload": payload}, timeout=60)
-        if not r.ok:
-            raise RuntimeError("private write failed HTTP %s" % r.status_code)
+        r = self._call("POST", json={"set_name": OUT_SET, "part": part, "meta": meta, "payload": payload})
+        if r.ok:
+            return
+        if r.status_code == 409:   # 前次逾時但其實已寫入：只有內容雜湊相同才算成功
+            got = self._get({"set_name": "eq." + OUT_SET, "part": "eq.%d" % part, "select": "meta"})
+            if got and got[0]["meta"].get("sha256") == meta.get("sha256"):
+                return
+        raise RuntimeError("private write failed HTTP %s" % r.status_code)
 
 
 def main():

@@ -138,5 +138,57 @@ st5 = Store(ctrl)
 res = F.run(st5, lambda s, d: ok(s), ck.sleep, ck.now, batch=50, interval=8.0, max_seconds=20)
 check("超過時間預算就收尾寫入", res["state"] == "time_budget" and 0 < res["ok"] < 7 and len(st5.parts) == 1, res)
 
+# ---- 儲存層：閒置連線會被雲端網路切斷（run 53291423381 在第一次寫入逾時）
+class Resp:
+    def __init__(self, code, body=None):
+        self.status_code, self.ok, self._b = code, code < 300, body
+
+    def json(self):
+        return self._b
+
+    def raise_for_status(self):
+        if not self.ok:
+            raise RuntimeError(self.status_code)
+
+
+def make_send(script, log):
+    def send(method, url, **kw):
+        log.append((method, kw))
+        x = script.pop(0)
+        if isinstance(x, Exception):
+            raise x
+        return x
+    return send
+
+
+import requests
+
+log = []
+store = F.SupabaseStore("https://x.invalid", "k", send=make_send([requests.exceptions.ReadTimeout(), Resp(201)], log), sleep=lambda s: None)
+store.write(0, {"sha256": "aa"}, "p")
+check("寫入逾時會重試", [m for m, _ in log] == ["POST", "POST"])
+check("每次都要求不重用連線", all(k["headers"].get("Connection") == "close" for _, k in log))
+
+log = []
+store = F.SupabaseStore("https://x.invalid", "k", send=make_send([requests.exceptions.ReadTimeout(), Resp(409), Resp(200, [{"meta": {"sha256": "aa"}}])], log), sleep=lambda s: None)
+store.write(0, {"sha256": "aa"}, "p")
+check("前次其實已寫入（409）且雜湊相同視為成功", [m for m, _ in log] == ["POST", "POST", "GET"])
+
+log = []
+store = F.SupabaseStore("https://x.invalid", "k", send=make_send([Resp(409), Resp(200, [{"meta": {"sha256": "bb"}}])], log), sleep=lambda s: None)
+try:
+    store.write(0, {"sha256": "aa"}, "p")
+    check("雜湊不同不得視為成功", False)
+except RuntimeError:
+    check("雜湊不同不得視為成功", True)
+
+log = []
+store = F.SupabaseStore("https://x.invalid", "k", send=make_send([requests.exceptions.ConnectionError()] * 5, log), sleep=lambda s: None)
+try:
+    store.write(0, {"sha256": "aa"}, "p")
+    check("一直失敗要丟錯", False)
+except RuntimeError:
+    check("一直失敗要丟錯", len(log) == 5)
+
 print("失敗", len(FAIL))
 raise SystemExit(1 if FAIL else 0)
